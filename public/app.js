@@ -7,11 +7,9 @@ const mem = { get(k) { try { return localStorage.getItem(k); } catch { return nu
 // The app runs in two homes: inside Claude, or on its own site (then host.js provides the same storage).
 const host = window.MargeHost || null, use = n => host ? host.use(n) : claude.use(n);
 const urlOf = id => host ? host.url(id) : '/_blob/' + id;
-const PLACE = host ? 'your Google Drive' : 'your Claude account';
-const say = e => e?.code === 'quota_exceeded' || e?.code === 'quota_or_state' ? 'Your storage for this app is full. Delete a book you no longer need, then try again.' : 'Something went wrong while saving. Check your connection and try again.';
+const say = e => e?.code === 'quota_exceeded' || e?.code === 'quota_or_state' ? 'Your storage for this app is full. Delete a book you no longer need, then try again.' : e?.code === 'not_cached' ? 'Some older data is not on this device. Restore your backup ZIP.' : 'Something went wrong while saving. Reopen Marge and try again.';
 
 let db, assets, me = null, books = [], book = null, mode = 'read';
-const pdfPending = new Map(); let pdfTimer, pdfRunning = false;
 
 /* ---------- small dialogs ---------- */
 function ask({ title, text = '', yes = 'OK', no = 'Cancel', body = null, danger = false }) {
@@ -34,7 +32,7 @@ function showShelf() {
   $('empty').hidden = books.length > 0;
   $('books').replaceChildren(...books.map((b, n) => {
     const cover = b.cover ? el('img', { className: 'cover', src: b.cover, alt: '' }) : el('span', { className: 'cover' });
-    const open = el('button', { onclick: () => glide(cover, () => openBook(b)) }, cover, el('b', { textContent: b.title }), el('small', { textContent: b.pages.length === 1 ? '1 page' : b.pages.length + ' pages' }));
+    const open = el('button', { onclick: () => glide(cover, () => openBook(b)) }, cover, el('b', { textContent: b.title }), el('small', { textContent: b.pages.length + (b.pages.length===1 ? ' page' : ' pages') + (localBook(b.id) ? ' · This device' : ' · Older book') }));
     const more = el('button', { className: 'i', innerHTML: '<svg viewBox="0 0 24 24"><path stroke-width="3" d="M5 12h.01M12 12h.01M19 12h.01"/></svg>', onclick: () => editBook(b) });
     more.setAttribute('aria-label', 'Rename or delete ' + b.title);
     const box = el('div', { className: 'book' }, open, more); box.style.setProperty('--n', Math.min(n, 12)); return box;
@@ -62,26 +60,25 @@ async function editBook(b) {
 async function deleteBook(b) {
   if (!await ask({ title: 'Delete “' + b.title + '”?', text: 'Its pages and all your notes in it are deleted for good. The PDF on your iPad stays.', yes: 'Delete', danger: true })) return;
   try {
-    await db.doc('books/' + b.id).delete();
-    books = books.filter(x => x !== b); showShelf(); pdfPending.delete(b.id);
-    if (host?.deletePdf) host.deletePdf(b.id).catch(() => {});
-    for (const c of ['ink', 'text', 'thumbs']) for (const d of (await db.collection('books/' + b.id + '/' + c).get()).docs) await db.doc('books/' + b.id + '/' + c + '/' + d.id).delete();
-    for (const p of b.pages) if (p.a && assets) await assets.delete(p.a).catch(() => {});
+    await flush(); await bookQueue; if (dirty.size) throw Error('pending');
+    await host.libraryFiles.remove(b.id);
+    for(const p of b.pages) mem.del('ink:'+b.id+':'+p.id);
+    books=books.filter(x=>x!==b);showShelf();
   } catch (e) { tell('Not fully deleted', say(e)); }
 }
 
 const bare = b => { const { id, ...rest } = b; return rest; };
 let bookQueue = Promise.resolve();
-const saveBook = b => { const go = async () => { await db.doc('books/' + b.id).set(JSON.parse(JSON.stringify(bare(b)))); queuePdf(b.id); }; return bookQueue = bookQueue.then(go, go); };
+const saveBook = b => { const go = async () => { await db.doc('books/' + b.id).set(JSON.parse(JSON.stringify(bare(b)))); }; return bookQueue = bookQueue.then(go, go); };
 
 /* ---------- import: only the pages you choose, made smaller ---------- */
-const SIZES = [[1400, .72, .19], [2000, .78, .4], [2700, .82, .75]];   // pixels wide, JPEG quality, rough MB a page
+let pdfJsReady;
 let pdf = null, file = null, target = null, stop = false, busy = false;
 
 const script = src => new Promise((ok, no) => document.head.append(el('script', { src, onload: ok, onerror: () => no(new Error('load')) })));
 
 async function openPDF(f) {
-  if (!window.pdfjsLib) { await script('pdf.min.js'); pdfjsLib.GlobalWorkerOptions.workerSrc = 'pdf.worker.min.js'; }
+  if (!window.pdfjsLib) { await (pdfJsReady ||= script('pdf.min.js').catch(e=>{ pdfJsReady=null; throw e; })); pdfjsLib.GlobalWorkerOptions.workerSrc = 'pdf.worker.min.js'; }
   // The file is read in small slices, so a 200 MB book is never loaded whole.
   const first = new Uint8Array(await f.slice(0, 65536).arrayBuffer());
   const feed = new pdfjsLib.PDFDataRangeTransport(f.size, first);
@@ -98,12 +95,22 @@ async function render(n, px, canvas) {
   return { page, h: Math.round(view.height / view.width * 1000) };
 }
 
-$('add').onclick = () => { target = null; $('file').value = ''; $('file').click(); };
-$('addMore').onclick = () => { closeMenus(); target = book; $('file').value = ''; $('file').click(); };
+let converting = false;
+const localBook = id => typeof id === 'string' && /^pdf_[a-z0-9-]+$/i.test(id);
+const sourceKeys = b => [...new Set(b.pages.map(p => p.src).filter(Boolean))];
+function chooseFile(existing, convert = false) {
+  target = existing; converting = convert;
+  $('file').accept = existing ? 'application/pdf,.pdf' : 'application/pdf,.pdf,application/zip,.zip';
+  $('file').value = ''; $('file').click();
+}
+$('add').onclick = () => chooseFile(null);
+$('addMore').onclick = () => { closeMenus(); chooseFile(book); };
+$('usePdf').onclick = () => { closeMenus(); chooseFile(book,true); };
 $('file').onchange = async () => {
   file = $('file').files[0]; if (!file) return;
-  if (/\.zip$/i.test(file.name)) return restore(file);
-  $('impT').textContent = file.name.replace(/\.pdf$/i, ''); $('impP').textContent = 'Opening ' + (file.size / 1e6).toFixed(0) + ' MB file…';
+  if (!target && /\.zip$/i.test(file.name)) return restore(file);
+  $('impT').textContent = converting ? 'Match your notes to this PDF' : file.name.replace(/\.pdf$/i, '');
+  $('impP').textContent = 'Opening PDF…';
   $('impForm').hidden = $('impGo').hidden = $('bar').hidden = true; $('err').textContent = ''; $('impNo').textContent = 'Cancel';
   $('imp').showModal(); busy = false; stop = false;
   const mine = file;
@@ -112,36 +119,43 @@ $('file').onchange = async () => {
     const opened = await openPDF(mine);
     if (file !== mine || !$('imp').open) return opened.destroy();
     pdf = opened;
-  } catch (e) {
+    const original = converting ? target.pages.filter(p => p.a || p.recovered).map(p=>p.n) : [];
+    if (converting && (!original.length || original.some(n=>!Number.isInteger(n) || n<1 || n>pdf.numPages)))
+      throw Error('mismatch');
+    $('impP').textContent = converting ? 'Choose the exact original edition without your Marge notes. Check these previews. Your old book will stay unchanged.' : pdf.numPages+' pages. Your PDF and editable notes will autosave in this browser.';
+    $('from').max = $('to').max = pdf.numPages;
+    $('from').value = converting ? Math.min(...original) : 1;
+    $('to').value = converting ? Math.max(...original) : pdf.numPages;
+    $('from').disabled = $('to').disabled = converting;
+    $('impForm').hidden = $('impGo').hidden = false; ranged(); peek();
+  } catch(e) {
     $('impP').textContent = '';
-    return $('err').textContent = e?.name === 'PasswordException' ? 'This PDF has a password. Remove it first, then try again.' : 'This file could not be opened as a PDF.';
+    $('err').textContent = e.message === 'mismatch' ? 'The page numbers don’t match. Choose the original book.' : e.name === 'PasswordException' ? 'Remove the PDF password first.' : 'This PDF could not be opened.';
   }
-  $('impP').textContent = pdf.numPages + ' pages. Which ones do you want?';
-  $('from').max = $('to').max = pdf.numPages; $('from').value = 1; $('to').value = Math.min(pdf.numPages, 30);
-  $('impForm').hidden = $('impGo').hidden = false; ranged(); peek();
 };
-
 function range() {
-  const a = +$('from').value, b = +$('to').value, ok = Number.isInteger(a) && Number.isInteger(b) && a >= 1 && b >= a && b <= pdf.numPages;
-  return ok ? [a, b] : null;
+  const a = +$('from').value, b = +$('to').value;
+  return Number.isInteger(a) && Number.isInteger(b) && a>=1 && b>=a && b<=pdf.numPages ? [a,b] : null;
 }
 function ranged() {
-  const r = range(), q = SIZES[+document.querySelector('[name=q]:checked').value];
-  $('err').textContent = r ? '' : 'Choose pages between 1 and ' + pdf.numPages + ', with the first one before the last.';
-  const n = r ? r[1] - r[0] + 1 : 0;
-  $('est').textContent = r ? n + (n === 1 ? ' page' : ' pages') + ', about ' + Math.max(1, Math.round(n * q[2])) + ' MB after shrinking' : '';
-  $('impGo').textContent = r ? 'Import ' + n + (n === 1 ? ' page' : ' pages') : 'Import';
+  const r=range();
+  $('err').textContent = r ? '' : 'Choose pages between 1 and '+pdf.numPages+'.';
+  $('est').textContent = converting ? 'Your notes, bookmarks and added pages will be copied by page number. Check their placement before relying on the copy.' : 'Keeps the full PDF ('+(file.size/1e6).toFixed(1)+' MB) on this device. Use Back up this book for a restorable copy in Files.';
+  $('impGo').textContent = converting ? 'Create PDF copy' : target ? 'Add pages' : 'Save on this device';
   return r;
 }
-let peeking = null;
-async function peek() {            // small previews of the first and last page chosen
-  if (peeking) return peeking.again = true;
-  peeking = {};
-  try { const r = range(); if (r && pdf && !busy) { await render(r[0], 260, $('cf')); if (!busy) await render(r[1], 260, $('ct')); } } catch {}
-  const again = peeking.again; peeking = null; if (again) peek();
+let peeking;
+function peek() {
+  const r = range(), current = pdf;
+  if (!r || busy) return;
+  peeking = Promise.resolve(peeking).then(async () => {
+    if (current !== pdf || busy) return;
+    await render(r[0],260,$('cf'));
+    if (current === pdf) await render(r[1],260,$('ct'));
+  }).catch(()=>{});
 }
-let peekT; for (const id of ['from', 'to']) $(id).oninput = () => { ranged(); clearTimeout(peekT); peekT = setTimeout(peek, 350); };
-$('q').onchange = ranged;
+let peekT;
+for (const id of ['from','to']) $(id).oninput = () => { ranged(); clearTimeout(peekT); peekT = setTimeout(peek,350); };
 
 async function patient(job) {      // waits and tries again when the server is busy
   for (let i = 0; ; i++) try { return await job(); } catch (e) { if (i > 4 || !['rate_limited', 'store_unavailable', 'unavailable', 'resource_exhausted', 'upstream_error'].includes(e?.code)) throw e; await wait(1200 * 2 ** i * (1 + Math.random() / 2)); }
@@ -158,53 +172,86 @@ function textOf(content, page) {   // words and where they sit, so they can be s
   return out;
 }
 
+// Copy bytes into an independent Blob. A File handle can stop working when
+// the picked file is moved or replaced in Files.
+async function durableCopy(f) {
+  const chunks = [];
+  for (let offset=0; offset<f.size; offset+=4194304) {
+    if (stop) throw {stop:true};
+    chunks.push(new Blob([await f.slice(offset,offset+4194304).arrayBuffer()]));
+  }
+  return new Blob(chunks,{type:'application/pdf'});
+}
+function localHeader(b) {
+  const header = bare(b);
+  return JSON.parse(JSON.stringify(header));
+}
+async function matchOldPage(b,p,page,h) {
+  if (Math.abs(h-p.h)>4) throw Error('mismatch');
+  const text = await db.doc('books/'+b.id+'/text/'+p.id).get();
+  const clean = s => s.normalize('NFKC').toLowerCase().replace(/\s/g,'').slice(0,120);
+  if (!text.exists) return;
+  const old = clean(JSON.parse(text.data().t).map(t=>t[0]).join(''));
+  if (old.length < 20) return;
+  const fresh = clean(textOf(await page.getTextContent(),page).map(t=>t[0]).join(''));
+  if (old !== fresh.slice(0,old.length)) throw Error('mismatch');
+}
 $('impGo').onclick = async () => {
   const r = ranged(); if (!r || busy) return;
-  if (!assets) return $('err').textContent = 'Books can only be added from the account that owns this app.';
-  busy = true; await peeking; const [px, quality] = SIZES[+document.querySelector('[name=q]:checked').value];
-  $('impForm').hidden = $('impGo').hidden = true; $('bar').hidden = false; $('bar').value = 0; $('impNo').textContent = 'Stop';
-  const total = r[1] - r[0] + 1, canvas = document.createElement('canvas'), small = document.createElement('canvas');
-  const b = target || { id: uid(), title: file.name.replace(/\.pdf$/i, ''), pages: [], marks: [], made: Date.now(), used: Date.now() };
-  let bytes = 0, done = 0, thumbs = {}, waiting = [], problem = null;
-
-  const keepThumbs = async () => { if (Object.keys(thumbs).length) { const t = thumbs; thumbs = {}; await patient(() => db.doc('books/' + b.id + '/thumbs/' + uid()).set(t)); } };
-  const store = async (n, h, blob, text) => {
-    const id = 'p' + n + '-' + uid();
-    const up = await patient(() => assets.upload(blob, { type: 'image/jpeg' }));
-    if (text.length) { let t = text; while (JSON.stringify(t).length > 240000) t = t.slice(0, t.length * .8 | 0); await patient(() => db.doc('books/' + b.id + '/text/' + id).set({ t: JSON.stringify(t) })); }
-    let at = b.pages.findIndex(p => p.n > n); if (at < 0) at = b.pages.length;
-    b.pages.splice(at, 0, { id, n, h, a: up.id });
-    bytes += blob.size; done++; return id;
-  };
-
+  busy = true; clearTimeout(peekT); await peeking;
+  $('impForm').hidden = $('impGo').hidden = true; $('bar').hidden=false; $('bar').value=0; $('impNo').textContent='Stop';
+  const base = target, now = Date.now(), src = uid();
+  const b = base ? JSON.parse(JSON.stringify(base)) : {title:file.name.replace(/\.pdf$/i,''),pages:[],marks:[]};
+  if (!base || converting) Object.assign(b,{id:'pdf_'+crypto.randomUUID(),made:now,used:now});
+  const first = converting ? cur : b.pages.length, docs = {}, canvas = document.createElement('canvas');
+  let committed = false;
   try {
-    for (let n = r[0]; n <= r[1] && !stop && !problem; n++) {
-      const { page, h } = await render(n, px, canvas);
-      const blob = await new Promise(ok => canvas.toBlob(ok, 'image/jpeg', quality));
-      small.width = 130; small.height = Math.round(130 * h / 1000); small.getContext('2d').drawImage(canvas, 0, 0, small.width, small.height);
-      const thumb = small.toDataURL('image/jpeg', .6);
-      if (!b.cover) { small.width = 300; small.height = Math.round(.3 * h); small.getContext('2d').drawImage(canvas, 0, 0, small.width, small.height); b.cover = small.toDataURL('image/jpeg', .7); }
-      const text = textOf(await page.getTextContent().catch(() => ({ items: [] })), page);
-      page.cleanup();
-      const job = store(n, h, blob, text).then(async id => {
-        thumbs[id] = thumb; $('bar').value = done / total;
-        $('impP').textContent = 'Page ' + done + ' of ' + total + ' saved. ' + (bytes / 1e6).toFixed(1) + ' MB so far.';
-        if (Object.keys(thumbs).length >= 25) await keepThumbs();
-        if (done % 5 === 0) await saveBook(b);
-      }).catch(e => { problem = e; });
-      waiting.push(job); if (waiting.length >= 3) await waiting.shift();
+    await flush(); await bookQueue;
+    if (dirty.size) throw Error('pending');
+    const chosen = converting ? b.pages.filter(p=>p.a || p.recovered) : Array.from({length:r[1]-r[0]+1},(_,i)=>({id:'p'+uid(),n:r[0]+i}));
+    if (!converting) b.pages.push(...chosen);
+    for (const [i,p] of chosen.entries()) {
+      if (stop) throw {stop:true};
+      const page = await pdf.getPage(p.n), v = page.getViewport({scale:1}), h = Math.round(v.height*1000/v.width);
+      if (converting) await matchOldPage(base,p,page,h);
+      if (!i && (!base || converting)) {
+        await render(p.n,270,canvas);
+        b.cover = canvas.toDataURL('image/webp',.8);
+      }
+      page.cleanup(); delete p.a; delete p.recovered; delete p.pdfN; Object.assign(p,{src,h});
+      $('bar').value = (i+1)/chosen.length;
+      $('impP').textContent = 'Checking page '+(i+1)+' of '+chosen.length+'…';
+      if (i%10===0) await wait(0);
     }
-  } catch (e) { problem = problem || e; }
-  await Promise.all(waiting);
-  canvas.width = canvas.height = 0;
-  try { if (done) { await keepThumbs(); await patient(() => saveBook(b)); } } catch (e) { problem = problem || e; }
-  pdf?.destroy(); pdf = null; busy = false; $('bar').hidden = true; $('impNo').textContent = 'Close';
-  if (done && !target && !books.includes(b)) books.unshift(b);
-  if (done) showShelf();
-  if (problem) { $('impP').textContent = done ? done + ' of ' + total + ' pages were saved. You can import the rest later.' : ''; $('err').textContent = problem.code ? say(problem) : 'One of the pages could not be read.'; if (target) await openBook(b, true); return; }
-  $('imp').close();
-  if (done) await openBook(b, true, target ? b.pages.findIndex(p => p.n === r[0]) : 0);
+    if (converting) {
+      for (const p of b.pages) {
+        if (stop) throw {stop:true};
+        const list = await stored({book:base.id,page:p},true);
+        if (list.length) docs['ink/'+p.id]={s:list,n:1};
+      }
+    }
+    $('impP').textContent = 'Saving the PDF on this device…';
+    const blob = await durableCopy(file);
+    if (stop) throw {stop:true};
+    $('impNo').disabled=true;
+    const place = converting ? places[base.id] : null;
+    await host.libraryFiles.importBook(b.id,localHeader(b),[[src,blob]],docs,place);
+    committed=true;
+    if (place) places[b.id]={...place};
+    if (base && !converting) Object.assign(base,b); else books.unshift(b);
+    $('imp').close(); showShelf();
+    await openBook(base && !converting ? base : b,true,first);
+    status('Saved on this device');
+  } catch(e) {
+    if (committed) return tell('PDF saved','Reopen the book from your shelf.');
+    $('bar').hidden=true; $('impP').textContent='No book was changed.'; $('impNo').textContent='Close';
+    $('err').textContent = e.stop ? 'Stopped.' : e.message==='mismatch' ? 'This PDF doesn’t match your saved pages. Choose the same edition and page order.' : e.code==='quota_exceeded' || e.name==='QuotaExceededError' ? 'There isn’t enough space on this device.' : 'Unable to save the PDF or read all your notes. Check available storage and try again. If old data is missing, restore the backup ZIP.';
+  } finally {
+    canvas.width=canvas.height=0; busy=false; $('impNo').disabled=false;
+    pdf?.destroy(); pdf=null; file=null; $('file').value='';
+  }
 };
+
 $('impNo').onclick = () => { if (busy) { stop = true; $('impNo').textContent = 'Stopping…'; } else { $('imp').close(); pdf?.destroy(); pdf = null; file = null; } };
 $('imp').oncancel = e => { if (busy) e.preventDefault(); };
 
@@ -227,9 +274,11 @@ function mark() {
 const sendPlace = id => { clearTimeout(placeT); if (places[id]) db.doc('state/' + id).set(places[id]).catch(() => {}); };
 
 async function openBook(b, fresh, at) {
-  if (book && book !== b) flush();
-  views.forEach(unmount); watch?.disconnect();
-  book = b; undoS = []; redoS = []; zoom = 1; thumbsOf = {}; undone();
+  if (book && book !== b) {await flush();if(dirty.size)return tell('Save incomplete','Wait until your notes are saved before opening another book.');}
+  views.forEach(unmount); watch?.disconnect(); releaseSources(); views=[];
+  $('usePdf').hidden = !b.pages.some(p=>p.a || p.recovered) || b.pages.some(p=>p.src && !p.recovered);
+  $('addMore').hidden = !localBook(b.id);
+  book = b; undoS = []; redoS = []; zoom = 1; thumbsOf = {}; undone(); cloud(dirty.size ? 'wait' : 'ok');
   $('shelf').hidden = true; $('reader').hidden = false; 
   const spot = at === undefined ? places[b.id] : null, last = at ?? b.pages.findIndex(p => p.id === spot?.p); cur = Math.max(0, last);
   lastW = $('scroll').clientWidth; layout(); go(cur); if (spot?.f && last >= 0) $('scroll').scrollTop += spot.f * views[cur].box.offsetHeight;
@@ -264,18 +313,73 @@ function ruled(kind, ctx, w, h) {
   if (kind === 'french') { const mm = 1000 / 210; let i = 0; for (let y = 16 * mm; y < H - 8 * mm; y += 2 * mm) line(0, y, 1000, y, i % 4 ? soft : strong, i++ % 4 ? .7 : 1.4); for (let x = 41 * mm; x < 1000; x += 8 * mm) line(x, 0, x, H, strong, .9); line(41 * mm, 0, 41 * mm, H, '#e5737f', 1.8); }
 }
 
+// PDF.js loads the active book by byte range. Only visible pages get canvases.
+const openSources = new Map();
+function releaseSources() {
+  for (const doc of openSources.values()) doc.then(d=>d.destroy()).catch(()=>{});
+  openSources.clear();
+}
+function directPage(id,p) {
+  const key=id+'/'+p.src;
+  if (!openSources.has(key)) {
+    const doc = host.libraryFiles.source(id,p.src).then(openPDF);
+    openSources.set(key,doc);
+    doc.catch(()=>{ if(openSources.get(key)===doc) openSources.delete(key); });
+  }
+  return openSources.get(key).then(d=>d.getPage(p.pdfN ?? p.n));
+}
+async function drawPdf(v) {
+  if (!v.on || !v.page.src) return;
+  v.task?.cancel();
+  const seq = v.renderSeq = (v.renderSeq||0)+1;
+  const canvas = document.createElement('canvas');
+  try {
+    const page = await directPage(v.book,v.page);
+    if (!v.on || seq!==v.renderSeq) return;
+    v.pdfPage=page;
+    const base=page.getViewport({scale:1}), ratio=base.height/base.width;
+    const width=Math.min(3000,Math.sqrt(5e6/ratio),v.box.clientWidth*Math.min(devicePixelRatio||1,2.5));
+    const viewport=page.getViewport({scale:width/base.width});
+    canvas.width=Math.ceil(viewport.width); canvas.height=Math.ceil(viewport.height);
+    canvas.className='pdfPaper';
+    const task = v.task = page.render({canvasContext:canvas.getContext('2d',{alpha:false}),viewport});
+    await task.promise;
+    if (!v.on || seq!==v.renderSeq) return;
+    if (v.paper) { v.paper.remove(); v.paper.width=v.paper.height=0; }
+    v.box.prepend(canvas); v.paper=canvas;
+    if (!v.words) {
+      let entries; if(v.page.recovered){const cached=await db.doc('books/'+v.book+'/text/'+v.page.id).get();if(cached.exists) entries=JSON.parse(cached.data().t);}
+      if(!entries) entries=textOf(await page.getTextContent(),page);
+      if (v.on && seq===v.renderSeq) { v.words=entries; words(v); }
+    }
+  } catch(e) {
+    if (v.on && seq===v.renderSeq && e.name!=='RenderingCancelledException')
+      status(v.paper ? 'Text selection unavailable on this page.' : 'Couldn’t open this page. Reopen the book or restore a backup.',true);
+  } finally {
+    if (v.paper!==canvas) canvas.width=canvas.height=0;
+    if (seq===v.renderSeq) v.task=null;
+  }
+}
+function resizePdf(v) {
+  if (!v.page.src) return;
+  clearTimeout(v.rerender); v.rerender=setTimeout(()=>drawPdf(v),180);
+}
+
 function mount(v) {
   if (v.on) return; v.on = true;
   if (v.page.a) v.box.append(v.img = el('img', { alt: 'Page ' + v.page.n, decoding: 'async', draggable: false, onload() { this.classList.add('in'); } })), picture(v);
   v.tl = el('div', { className: 'tl' }); v.cv = el('canvas'); v.box.append(v.tl, v.cv);
-  fit(v); if (!v.page.a) paint(v); load(v).then(() => { if (v.on) { paint(v); boxes(v); } }, () => {});
+  fit(v); if (v.page.src) drawPdf(v); else if (!v.page.a) paint(v); load(v).then(() => { if (v.on) { paint(v); boxes(v); } }, () => {});
   if (v.page.a) (v.text ||= db.doc('books/' + v.book + '/text/' + v.page.id).get().then(s => s.exists ? JSON.parse(s.data().t) : []).catch(() => { v.text = null; return []; })).then(t => { if (v.on) { v.words = t; words(v); } });
 }
-async function picture(v) { const img = v.img; try { const u = await urlOf(v.page.a); if (v.img === img) img.src = u; } catch { status('A page couldn’t load. Check your connection.'); } }
+async function picture(v) { const img = v.img; try { const u = await urlOf(v.page.a); if (v.img === img) img.src = u; } catch { status('A page couldn’t load. Restore your backup ZIP if this is an older book.'); } }
 function unmount(v) {
   if (!v?.on) return; v.on = false;
   if (v.cv) v.cv.width = v.cv.height = 0;       // hands the memory back straight away
   if (v.img) v.img.removeAttribute('src');
+  clearTimeout(v.rerender); v.renderSeq=(v.renderSeq||0)+1; v.task?.cancel(); v.task=null;
+  if (v.paper) { v.paper.width=v.paper.height=0; v.paper=null; }
+  v.pdfPage?.cleanup(); v.pdfPage=null;
   v.box.replaceChildren(); v.img = v.tl = v.cv = v.words = null;
 }
 function fit(v) {
@@ -295,7 +399,7 @@ function fit(v) {
 function paint(v) {
   if (!v.cv) return; const ctx = v.cv.getContext('2d');
   ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, v.cv.width, v.cv.height); ctx.translate(-v.ox, -v.oy);
-  if (!v.page.a) ruled(v.page.k, ctx, v.k * 1000, v.k * v.page.h);
+  if (!v.page.a && !v.page.src) ruled(v.page.k, ctx, v.k * 1000, v.k * v.page.h);
   for (const s of v.items || []) if (s.t === 'hl') Ink.draw(ctx, s, v.k);
   for (const s of v.items || []) if (s.t === 'pen') Ink.draw(ctx, s, v.k);
 }
@@ -344,28 +448,28 @@ async function editText(v, s, isNew) {
 /* ---------- notes: load, save, undo ---------- */
 const key = v => 'ink:' + v.book + ':' + v.page.id;
 const path = (v, i) => 'books/' + v.book + '/ink/' + v.page.id + (i ? '.' + i : '');
-async function stored(v) {
+async function stored(v, strict=true) {
   const head = await patient(() => db.doc(path(v, 0)).get()); if (!head.exists) return [];
-  const d = head.data(), list = [...d.s]; for (let i = 1; i < (d.n || 1); i++) { const more = await patient(() => db.doc(path(v, i)).get()); if (more.exists) list.push(...more.data().s); } return list;
+  const d = head.data(), list = [...d.s]; for (let i = 1; i < (d.n || 1); i++) { const more = await patient(() => db.doc(path(v, i)).get()); if (more.exists) list.push(...more.data().s); else if(strict) throw Error("Incomplete notes"); } return list;
 }
 function load(v) {
   return v.loading ||= (async () => {
     const local = mem.get(key(v)), list = local ? JSON.parse(local) : await stored(v);
     v.seen = new Set(list); v.items = list.map(Ink.unpack);
-  })().catch(() => { v.loading = null; status('Your notes on this page couldn’t load. Check your connection.', true); throw 0; });
+  })().catch(() => { v.loading = null; status('Your notes on this page couldn’t load. If this is an older book, restore your backup ZIP.', true); throw 0; });
 }
 const dirty = new Set(); let timer = null, saving = null, failed = 0;
 let savedAt = 0;
-const SKY = '<path d="M7 19a4.500 4.500 0 01-.6-8.960A6 6 0 0118 9.500a4.800 4.800 0 01-.5 9.500z"/>';
-const FACE = { ok: ['All notes saved', SKY + '<path class="tick" d="M9.200 13.800l2.200 2.200 3.800-4"/>'], wait: ['Saving…', SKY + '<path class="ring" d="M12 10.800a2.700 2.700 0 102.700 2.700"/>'], bad: ['Not saved yet', SKY + '<path d="M12 11v3M12 16.300h.01"/>'] };
-function cloud(s) { if (cloud.s === s) return; cloud.s = s; const c = $('cloud'); c.className = 'i ' + s; c.innerHTML = '<svg viewBox="0 0 24 24">' + FACE[s][1] + '</svg>'; c.setAttribute('aria-label', FACE[s][0]); }
+const DEVICE='<rect x="4" y="2" width="16" height="20" rx="3"/>';
+const FACE={ok:['Saved on this device','<path d="M8 12l3 3 5-6"/>'],wait:['Saving…','<path class="ring" d="M12 9a3 3 0 103 3"/>'],bad:['Not saved yet','<path d="M12 8v5M12 16h.01"/>']};
+function cloud(s){if(cloud.s===s)return;cloud.s=s;const c=$('cloud');c.className='i '+s;c.innerHTML='<svg viewBox="0 0 24 24">'+DEVICE+FACE[s][1]+'</svg>';c.title=FACE[s][0];c.setAttribute('aria-label',c.title);}
 const clock = t => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 function status(text, stay) { clearTimeout(status.t); $('save').textContent = text; $('save').hidden = !text; if (text && !stay) status.t = setTimeout(() => $('save').hidden = true, 1500); }
 function touch(v) {
   dirty.add(v); cloud('wait');
   v.packed = v.items.map(s => s.z ||= Ink.pack(s)); v.packed.forEach(z => v.seen?.add(z));
-  mem.set(key(v), JSON.stringify(v.packed));     // a copy on the iPad until the server has it
-  later();
+  const journaled=mem.set(key(v), JSON.stringify(v.packed)); // recovery copy until the local transaction commits
+  if(journaled) later(); else flush();
 }
 function later(ms = 900) { if (!timer) timer = setTimeout(() => { timer = null; flush(); }, ms); }
 function flush() {
@@ -374,19 +478,18 @@ function flush() {
     for (const v of [...dirty]) {
       if (!v.items) continue;
       dirty.delete(v);
-      const list = v.packed = v.items.map(s => s.z ||= Ink.pack(s)), text = JSON.stringify(list), parts = [[]]; let n = 0;
-      for (const s of list) { const len = JSON.stringify(s).length + 1; if (n + len > 200000) { parts.push([]); n = 0; } parts.at(-1).push(s); n += len; }
+      const list = v.packed = v.items.map(s => s.z ||= Ink.pack(s)), text = JSON.stringify(list);
       try {
-        for (let i = parts.length - 1; i >= 0; i--) await db.doc(path(v, i)).set(i ? { s: parts[i] } : { s: parts[0], n: parts.length });
+        await db.doc(path(v, 0)).set({s:list,n:1});
         if (mem.get(key(v)) === text) mem.del(key(v));
-        if (failed) status('Saved'); failed = 0; savedAt = Date.now(); queuePdf(v.book);
+        if (failed) status('Saved'); failed = 0; savedAt = Date.now();
       } catch (e) {
         dirty.add(v); failed++; cloud('bad');
         status(e?.code === 'quota_exceeded' ? say(e) : 'Not saved yet. Trying again…', true);
         if (e?.code !== 'quota_exceeded') later(Math.min(30000, 2000 * failed));
       }
     }
-    if (!dirty.size && !host) cloud('ok');
+    if (!dirty.size) cloud('ok');
   });
 }
 addEventListener('online', () => { if (dirty.size) flush(); });
@@ -401,12 +504,7 @@ async function rescue() {
   }
   if (dirty.size) { cloud('wait'); flush(); }
 }
-$('cloud').onclick = async () => {
-  closeMenus(); if (dirty.size) await flush();
-  if (host) return host.explain(tell);
-  const s = dirty.size ? 'Some notes are still on their way. They’re kept on this device until they arrive.' : savedAt ? 'Last saved at ' + clock(savedAt) + '. Notes save by themselves about a second after you stop writing.' : 'Nothing new to save. Notes save by themselves about a second after you stop writing.';
-  await tell(dirty.size ? 'Saving your notes' : 'All notes are saved', s + ' They’re in the cloud, in ' + PLACE + '.');
-};
+$('cloud').onclick=async()=>{closeMenus();await flush();return dirty.size?tell('Save incomplete','Keep Marge open. Free space on this device and try again.'):host.explain(tell);};
 addEventListener('visibilitychange', () => { if (document.hidden) { if (book) { mark(); sendPlace(book.id); } flush(); } }); addEventListener('pagehide', () => { mark(); flush(); });
 
 function change(v, items, quiet) {
@@ -508,7 +606,7 @@ function zoomTo(z, x, y) {
   const v = views[near(y)], box = v.box.getBoundingClientRect(), fx = (x + r.left - box.left) / box.width, fy = (y + r.top - box.top) / box.height;
   zoom = z; unselect(); size();
   scroll.scrollLeft = v.box.offsetLeft + fx * v.box.offsetWidth - x; scroll.scrollTop = v.box.offsetTop + fy * v.box.offsetHeight - y;
-  views.forEach(w => { if (w.on) { fit(w); paint(w); boxes(w); if (w.words) words(w); } });
+  views.forEach(w => { if (w.on) { fit(w); resizePdf(w); paint(w); boxes(w); if (w.words) words(w); } });
 }
 const near = y => { const at = scroll.scrollTop + y; let lo = 0, hi = views.length - 1; while (lo < hi) { const m = lo + hi + 1 >> 1; if (views[m].box.offsetTop <= at) lo = m; else hi = m - 1; } return lo; };
 const mid = t => [(t[0].clientX + t[1].clientX) / 2, (t[0].clientY + t[1].clientY) / 2, Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY)];
@@ -523,7 +621,7 @@ async function ease(f) {
   zoomTo(zoom * f);
 }
 $('zin').onclick = () => ease(1.25); $('zout').onclick = () => ease(.8);
-let lastW = 0; new ResizeObserver(() => { const w = scroll.clientWidth; if (book && w && Math.abs(w - lastW) > 1) { const keepAt = cur, old = views[cur].box, f = Math.max(0, (scroll.scrollTop + 74 - old.offsetTop) / old.offsetHeight); lastW = w; size(); go(keepAt); scroll.scrollTop += f * views[keepAt].box.offsetHeight; views.forEach(v => { if (v.on) { fit(v); paint(v); boxes(v); if (v.words) words(v); } }); } }).observe(scroll);
+let lastW = 0; new ResizeObserver(() => { const w = scroll.clientWidth; if (book && w && Math.abs(w - lastW) > 1) { const keepAt = cur, old = views[cur].box, f = Math.max(0, (scroll.scrollTop + 74 - old.offsetTop) / old.offsetHeight); lastW = w; size(); go(keepAt); scroll.scrollTop += f * views[keepAt].box.offsetHeight; views.forEach(v => { if (v.on) { fit(v); resizePdf(v); paint(v); boxes(v); if (v.words) words(v); } }); } }).observe(scroll);
 let settle; const refit = () => { if (act || pinch) return void (settle = setTimeout(refit, 150)); const a = scroll.scrollTop, l = scroll.scrollLeft; for (const v of views) { if (!v.on || v.win.whole) continue; const top = a - v.box.offsetTop, left = l - v.box.offsetLeft, w = v.win, W = v.box.clientWidth, H = v.box.clientHeight; if (top + scroll.clientHeight < 0 || top > H) continue; if (Math.max(0, top) < w.y || Math.max(0, left) < w.x || Math.min(H, top + scroll.clientHeight) > w.y + w.h + 1 || Math.min(W, left + scroll.clientWidth) > w.x + w.w + 1) { fit(v); paint(v); } } };
 scroll.addEventListener('scroll', () => { clearTimeout(settle); settle = setTimeout(refit, 60); if (!views.length || pinch) return; clearTimeout(mark.t); mark.t = setTimeout(mark, 250); const i = near(scroll.clientHeight * .4); if (i !== cur) { cur = i; counted(); } if (!$('card').hidden) $('card').hidden = true; }, { passive: true });
 
@@ -630,7 +728,7 @@ async function translate(text, marks, image) {
     set(card.out, true); place(marks);
   } catch (e) {
     if (ctl.signal.aborted) return;
-    set(host ? e?.message || 'That didn’t work. Check your connection and try again.' : e?.code === 'rate_limited' ? 'You’ve reached a Claude usage limit for now. Try again later.' : e?.code === 'not_granted' || e?.code === 'no_images' ? 'Claude can’t translate here. Hold your finger on the text and choose Translate in the iPad’s own menu.' : 'That didn’t work. Check your connection and try again.', false);
+    set(host ? e?.message || 'That didn’t work. Check available storage and try again. If old data is missing, restore the backup ZIP.' : e?.code === 'rate_limited' ? 'You’ve reached a Claude usage limit for now. Try again later.' : e?.code === 'not_granted' || e?.code === 'no_images' ? 'Claude can’t translate here. Hold your finger on the text and choose Translate in the iPad’s own menu.' : 'That didn’t work. Check available storage and try again. If old data is missing, restore the backup ZIP.', false);
   }
 }
 async function readBox(v, a, b) {
@@ -641,6 +739,7 @@ async function readBox(v, a, b) {
     let t = '', last = null; for (const i of inside) { t += last ? Math.abs(last[2] - i[2]) < i[4] * .5 ? i[1] - last[1] - last[3] > i[4] * .12 ? ' ' : '' : '\n' : ''; t += i[0]; last = i; }
     return translate(tidy(t), marks);
   }
+  if (v.page.src) return status('No selectable text here. Try a different area.');
   if (!v.img) return;
   const k = v.img.naturalWidth / 1000, c = el('canvas', { width: Math.min(1500, w * k), height: Math.min(1500, w * k) / w * h });
   c.getContext('2d').drawImage(v.img, x * k, y * k, w * k, h * k, 0, 0, c.width, c.height);
@@ -680,15 +779,9 @@ $('wordsBtn').onclick = async () => {
     const list = (await db.collection('words').get()).docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => b.at - a.at);
     $('wl').replaceChildren(...list.map(w => { const row = el('div', {}, el('span', {}, el('b', { textContent: w.fr }), el('bdi', { textContent: w.to })), el('button', { className: 'sec', textContent: 'Listen', onclick: () => speak(w.fr) }), el('button', { className: 'sec red', textContent: 'Delete', onclick: () => db.doc('words/' + w.id).delete().then(() => row.remove()) })); return row; }));
     if (!list.length) $('wl').textContent = 'Translate something in a book, then tap Save word.';
-  } catch { $('wl').textContent = 'Your words couldn’t load. Check your connection.'; }
+  } catch { $('wl').textContent = 'Your saved words couldn’t load. Restore your backup ZIP if they’re missing.'; }
 };
-$('me').onclick = async () => {
-  if (host) return host.account(ask, tell, { backup: () => backup(books), storage: used => used });
-  let used = ''; const body = el('div', { style: 'color:var(--soft)' }, 'Checking storage…');
-  assets?.list().then(({ usage: u }) => { used = (u.bytes / 1e6).toFixed(0) + ' MB of ' + (u.maxBytes >= 1e9 ? (u.maxBytes / 1e9).toFixed(1) + ' GB' : (u.maxBytes / 1e6).toFixed(0) + ' MB') + ' used for book pages.'; body.textContent = used; }, () => { body.textContent = ''; });
-  body.append(''); const all = el('button', { className: 'sec', textContent: 'Back up all books', style: 'width:100%;margin-top:16px', onclick: () => { $('ask').close(''); backup(books); } });
-  await ask({ title: me?.name || 'Your Claude account', no: '', body: el('div', {}, body, ...(books.length ? [all] : [])), text: (me?.isOwner ? 'You’re signed in with the Claude account that owns this app, so there’s no separate sign-up.' : 'You’re signed in with Claude, but this app belongs to someone else, so you can’t see their books.') + ' Your books and notes are saved in the cloud, and nobody else who opens this page can read your notes. To use another device, open this page there with the same account.' });
-};
+$('me').onclick=()=>host.account(ask,tell,{backup:()=>backup(books),flush:async()=>{await flush();await bookQueue;return !dirty.size;}});
 $('wX').onclick = () => $('words').close();
 
 /* ---------- verbs ---------- */
@@ -703,7 +796,7 @@ async function offerVerbs(text, marks) {
 async function openVerbs(v, fromPage) {
   verbSpot = fromPage ? card : null; closeMenus(); const box = $('vOut'); $('vq').value = v || ''; $('vList').replaceChildren(); if (!$('verbs').open) $('verbs').showModal();
   if (!v) { $('vq').focus(); box.replaceChildren(el('p', { textContent: 'Type a verb in any form: “aller”, “je vais” or “se lever”.' })); } else box.replaceChildren(el('p', { textContent: 'Looking it up…' }));
-  try { await Verbs.load(); } catch { return box.replaceChildren(el('p', { textContent: 'The verbs couldn’t load. Check your connection and try again.' })); }
+  try { await Verbs.load(); } catch { return box.replaceChildren(el('p', { textContent: 'The verbs couldn’t load. Check available storage and try again. If old data is missing, restore the backup ZIP.' })); }
   if (!v) box.append(el('div', { className: 'chips' }, ...['être', 'avoir', 'aller', 'faire', 'pouvoir', 'vouloir', 'devoir', 'savoir', 'prendre', 'venir', 'mettre', 'dire'].map(chip))); else showVerb(v, Verbs.SELF.has(v));
 }
 const chip = v => el('button', { className: 'sec', lang: 'fr', textContent: v, onclick: () => { $('vq').value = v; showVerb(v, Verbs.SELF.has(v)); } });
@@ -753,7 +846,7 @@ $('delPage').onclick = async () => {
   closeMenus(); const v = views[cur];
   if (views.length < 2) return tell('This is the only page', 'To remove it, delete the whole book from your shelf.');
   if (!await ask({ title: 'Remove this page?', text: 'The page and everything you wrote on it are deleted for good.', yes: 'Remove', danger: true })) return;
-  await flush(); dirty.delete(v); mem.del(key(v)); undoS = []; redoS = []; undone();
+  await flush(); if(dirty.size)return tell('Save incomplete','Wait until your notes are saved before removing a page.'); dirty.delete(v); mem.del(key(v)); undoS = []; redoS = []; undone();
   book.pages = book.pages.filter(p => p !== v.page); const at = Math.min(cur, book.pages.length - 1); layout(); go(at);
   try { await saveBook(book); await db.doc(path(v, 0)).delete(); if (v.page.a) await assets?.delete(v.page.a); } catch (e) { status(say(e)); }
 };
@@ -767,29 +860,64 @@ $('count').onclick = async () => {
 $('finger').checked = mem.get('finger') === '1'; $('finger').onchange = () => { mem.set('finger', $('finger').checked ? '1' : '0'); setMode(mode); };
 $('lang').value = mem.get('lang') || 'English'; $('lang').onchange = () => mem.set('lang', $('lang').value);
 $('back').onclick = async () => {
-  closeMenus(); clearTimeout(mark.t); mark(); setMode('read'); const b = book; sendPlace(b.id); flush().then(() => queuePdf(b.id, 1000));     // saving carries on while the shelf opens
-  await glide(views[cur]?.box, () => { const left = views; views = []; book = null; left.forEach(unmount); watch.disconnect(); $('pages').replaceChildren(); $('reader').hidden = true; $('shelf').hidden = false; showShelf(); }, () => $('books').children[books.indexOf(b)]?.querySelector('.cover'));
+  closeMenus(); clearTimeout(mark.t); mark(); setMode('read'); const b = book; sendPlace(b.id); await flush();     // saving carries on while the shelf opens
+  await glide(views[cur]?.box, () => { const left = views; views = []; book = null; left.forEach(unmount); releaseSources(); watch.disconnect(); $('pages').replaceChildren(); $('reader').hidden = true; $('shelf').hidden = false; showShelf(); }, () => $('books').children[books.indexOf(b)]?.querySelector('.cover'));
 };
 addEventListener('keydown', e => { if (!book || document.querySelector('dialog[open]')) return; if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); (e.shiftKey ? $('redo') : $('undo')).click(); } });
 
 /* ---------- save as PDF ---------- */
 /* ---------- backup: one zip with your pages, notes and saved words ---------- */
+$('backupAll').onclick=()=>backup(books);
 $('backupBtn').onclick = () => { closeMenus(); backup([book]); };
 async function backup(list) {
   const down = await use('downloads'); if (!down) return tell('Can’t save here', 'Saving files isn’t available in this view.');
   $('impT').textContent = 'Making your backup'; $('impP').textContent = 'Collecting your notes…'; $('impForm').hidden = $('impGo').hidden = true; $('bar').hidden = false; $('bar').value = 0; $('err').textContent = ''; $('impNo').textContent = 'Stop'; busy = true; stop = false; $('imp').showModal();
   try {
-    await flush(); const zip = Zip.writer(), out = { app: 'marge', v: 1, made: Date.now(), books: [], words: (await patient(() => db.collection('words').get())).docs.map(d => ({ ...d.data() })) };
+    await flush(); await bookQueue;
+    if (dirty.size) throw Error('Save pending');
+    const zip = Zip.writer(), out = { app:'marge',v:2,made:Date.now(),books:[],words:(await patient(() => db.collection('words').get())).docs.map(d=>({...d.data()})) };
     const total = list.reduce((n, b) => n + b.pages.length, 0); let n = 0;
     for (const b of list) {
-      const docs = {}; for (const c of ['ink', 'text', 'thumbs']) for (const d of (await patient(() => db.collection('books/' + b.id + '/' + c).get())).docs) docs[c + '/' + d.id] = d.data();
+      for (const key of sourceKeys(b)) {
+        if (stop) throw {stop:1};
+        await zip.add('pdf/'+b.id+'/'+key+'.pdf',await host.libraryFiles.source(b.id,key));
+      }
+      const docs = {}; for (const p of b.pages) { const list=await stored({book:b.id,page:p},true); if(list.length) docs['ink/'+p.id]={s:list,n:1}; if(p.a || p.recovered){const d=await db.doc('books/'+b.id+'/text/'+p.id).get();if(d.exists)docs['text/'+p.id]=d.data();} }
       for (const p of b.pages) { if (stop) throw { stop: 1 }; if (p.a) { const r = await fetch(await urlOf(p.a)); if (!r.ok) throw new Error('page'); await zip.add('pages/' + p.a + '.jpg', await r.blob()); } $('bar').value = ++n / total; $('impP').textContent = 'Page ' + n + ' of ' + total; }
       out.books.push({ id: b.id, book: bare(b), place: places[b.id] || null, docs });
     }
     await zip.add('marge.json', new Blob([JSON.stringify(out)])); const data = zip.end();
     busy = false; $('imp').close(); const day = new Date(), name = (list.length === 1 ? list[0].title.replace(/[\\/:*?"<>|]/g, '-') : 'All books') + ' - Marge backup ' + day.getFullYear() + '-' + String(day.getMonth() + 1).padStart(2, '0') + '-' + String(day.getDate()).padStart(2, '0') + '.zip';
-    if (await ask({ title: 'Your backup is ready', text: (data.size / 1e6).toFixed(1) + ' MB, with every page, note and saved word. Keep it in Files or Drive. To put it back, tap Add a PDF and choose this file.', yes: 'Save' })) await down.save({ filename: name, data });
-  } catch (e) { busy = false; $('imp').close(); if (!e?.stop && e?.code !== 'declined') tell('The backup wasn’t saved', 'Check your connection and try again.'); }
+    if (await ask({ title: 'Your backup is ready', text: (data.size / 1e6).toFixed(1) + ' MB. Includes the source files and editable notes. Save to Files, then use Add a PDF to restore this ZIP.', yes: 'Save' })) await down.save({ filename: name, data });
+  } catch (e) { busy = false; $('imp').close(); if (!e?.stop && e?.code !== 'declined') tell('The backup wasn’t saved', 'Check available storage and try again. If old data is missing, restore the backup ZIP.'); }
+}
+// A v1 ZIP contains only page images, not the original PDF. Package those
+// existing bytes into a single PDF (no separate JPEG assets on restore).
+async function recoverLegacy(zip,old,src,docs,place,progress=()=>{}) {
+  if(!window.PDFLib)await script('pdf-lib.min.js');
+  const id='pdf_'+crypto.randomUUID(),key=uid(),b={...src,id,pages:src.pages.map(p=>({...p})),made:Date.now(),title:src.title+(books.some(x=>x.title===src.title)?' (restored)':'')};
+  if(!b.pages.length)throw Error('Empty backup');
+  const out=await PDFLib.PDFDocument.create(),font=await out.embedFont(PDFLib.StandardFonts.Helvetica);
+  out.setTitle(b.title);
+  for(const [i,p] of b.pages.entries()){
+    if(stop)throw {stop:1};
+    if(!Number.isFinite(p.h)||p.h<=0)throw Error('Invalid page size');
+    if(p.a){
+      const blob=await zip.get('pages/'+p.a+'.jpg'),img=await out.embedJpg(await blob.arrayBuffer());
+      const w=595,h=.595*p.h,page=out.addPage([w,h]);
+      page.drawImage(img,{x:0,y:0,width:w,height:h});
+      for(const [str,x,y,tw,size,turn] of docs['text/'+p.id]?.t?JSON.parse(docs['text/'+p.id].t):[]){
+        try{page.drawText(str,{x:x*.595,y:h-y*.595,size:Math.max(.5,size*.595),font,opacity:0,rotate:PDFLib.radians(-(turn||0)/100)});}catch{}
+      }
+      p.pdfN=out.getPageCount();p.src=key;p.recovered=true;delete p.a;
+    }
+    progress(i+1);
+  }
+  const files=out.getPageCount()?[[key,new Blob([await out.save({objectsPerTick:30})],{type:'application/pdf'})]]:[];
+  if(stop)throw {stop:1};
+  await host.libraryFiles.importBook(id,localHeader(b),files,docs,place);
+  if(place)places[id]=place;
+  return b;
 }
 async function restore(f) {
   if (!assets) return tell('Can’t add books here', 'Books can only be added from the account that owns this app.');
@@ -797,66 +925,76 @@ async function restore(f) {
   let done = 0;
   try {
     const zip = await Zip.reader(f), all = JSON.parse(await (await zip.get('marge.json')).text()); if (all.app !== 'marge') throw { bad: 1 };
+    if(![1,2].includes(all.v))throw Error('Unsupported backup version');
     const total = all.books.reduce((n, b) => n + b.book.pages.length, 0); let n = 0;
     for (const { id: old, book: src, docs, place } of all.books) {
-      const twin = books.some(b => b.id === old), b = { ...src, id: twin ? uid() : old, title: src.title + (twin ? ' (restored)' : ''), pages: src.pages.map(p => ({ ...p })) }, wait4 = [];
-      let broke = null;
-      for (const p of b.pages) {
-        if (stop || broke) break;
-        if (p.a) { const blob = await zip.get('pages/' + p.a + '.jpg'); wait4.push(patient(() => assets.upload(new Blob([blob], { type: 'image/jpeg' }), { type: 'image/jpeg' })).then(u => { p.a = u.id; $('bar').value = ++n / total; $('impP').textContent = 'Page ' + n + ' of ' + total; }, e => { broke = e; })); if (wait4.length >= 3) await wait4.shift(); } else n++;
+      for(const p of src.pages){const head=docs['ink/'+p.id];if(head){if(!Array.isArray(head.s))throw Error('Invalid notes');for(let i=1;i<(head.n||1);i++)if(!Array.isArray(docs['ink/'+p.id+'.'+i]?.s))throw Error('Incomplete notes');}}
+      if (localBook(old)) {
+        const files = [], id='pdf_'+crypto.randomUUID();
+        const b={...src,id,title:src.title+(books.some(x=>x.title===src.title)?' (restored)':''),made:Date.now()};
+        if (!Array.isArray(b.pages) || !b.pages.length || b.pages.some(p=>p.a || (!p.src && !p.k) || !Number.isFinite(p.h) || p.h<=0)) throw Error('Invalid pages');
+        for (const key of sourceKeys(b)) {
+          if (!/^[a-z0-9-]+$/i.test(key)) throw Error('Invalid PDF reference');
+          const blob = await durableCopy(await zip.get('pdf/'+old+'/'+key+'.pdf'));
+          const opened=await openPDF(blob);
+          try {
+            for (const p of b.pages.filter(p=>p.src===key)) {
+              if (stop) throw {stop:1};
+              const page=await opened.getPage(p.pdfN ?? p.n);
+              const view=page.getViewport({scale:1});
+              if(Math.abs(Math.round(view.height/view.width*1000)-p.h)>4) throw Error('Invalid page size');
+              page.cleanup();
+            }
+          } finally { await opened.destroy(); }
+          files.push([key,blob]);
+        }
+        for(const [name,value] of Object.entries(docs)) {
+          if (!name.startsWith('ink/')) continue;
+          if (!Array.isArray(value.s)) throw Error('Invalid notes');
+          value.s.forEach(Ink.unpack);
+        }
+        if(stop) throw {stop:1};
+        await host.libraryFiles.importBook(id,localHeader(b),files,docs,place);
+        if(place) places[id]=place;
+        n+=b.pages.length; $('bar').value=n/total; books.unshift(b); done++; showShelf(); continue;
       }
-      await Promise.all(wait4); if (stop) throw { stop: 1 }; if (broke) throw broke;
-      for (const [k, d] of Object.entries(docs)) await patient(() => db.doc('books/' + b.id + '/' + k).set(d));
-      if (place) places[b.id] = { ...place, t: Date.now() };
-      await patient(() => saveBook(b)); if (place) sendPlace(b.id); books.unshift(b); done++; showShelf();
+      const b=await recoverLegacy(zip,old,src,docs,place,(i)=>{$('bar').value=(n+i)/total;$('impP').textContent='Page '+(n+i)+' of '+total;});
+      n+=b.pages.length;books.unshift(b);done++;showShelf();
+
     }
-    const have = new Set((await patient(() => db.collection('words').get())).docs.map(d => d.data().fr + '|' + d.data().to));
+    if (all.words?.length) {
+    const have = new Set((await patient(() => db.collection('words').get()).catch(()=>({docs:[]}))).docs.map(d => d.data().fr + '|' + d.data().to));
     for (const w of all.words || []) if (!have.has(w.fr + '|' + w.to)) await patient(() => db.collection('words').add(w));
+    }
     mem.set('places', JSON.stringify(places)); busy = false; $('imp').close(); tell('Your books are back', done === 1 ? 'One book was restored, with its notes.' : done + ' books were restored, with their notes.');
   } catch (e) { busy = false; $('bar').hidden = true; $('impNo').textContent = 'Close'; $('impP').textContent = done ? done + ' books were restored before it stopped.' : ''; $('err').textContent = e?.stop ? 'Stopped.' : e?.code ? say(e) : 'This file isn’t a Marge backup, or it’s damaged.'; }
 }
 
-// A single, current PDF for every book in Drive. The editable notes are still
-// saved immediately; preparing this larger, derived document is separate.
-function queuePdf(id, ms = 60000) {
-  if (!host?.publishPdf) return;
-  pdfPending.set(id, Date.now() + ms); armPdf();
-}
-function armPdf() {
-  clearTimeout(pdfTimer); if (pdfRunning || !pdfPending.size) return;
-  pdfTimer = setTimeout(runPdf, Math.max(100, Math.min(...pdfPending.values()) - Date.now()));
-}
-async function runPdf() {
-  if (pdfRunning) return;
-  const next = [...pdfPending].sort((a,b) => a[1]-b[1])[0];
-  if (!next) return;
-  const [id, due] = next;
-  if (due > Date.now()) return armPdf();
-  pdfPending.delete(id);
-  const b = books.find(x => x.id === id);
-  if (!b || !b.pages.length) return armPdf();
-  if (busy || document.hidden || !navigator.onLine || act) return queuePdf(id, 15000);
-  pdfRunning = true;
-  try { await syncPdf(b); }
-  catch (e) { console.warn('Marge PDF update deferred', e?.code || e?.message || ''); queuePdf(id, 60000); }
-  finally { pdfRunning = false; armPdf(); }
-}
 async function pdfSource(b) {
   const title = b.title, pages = b.pages.map(p => ({...p})), notes = [];
-  for (const p of pages) notes.push(await stored({book:b.id,page:p}));
-  const bytes = new TextEncoder().encode(JSON.stringify([title,pages,notes]));
-  const rev = [...new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))].map(x => x.toString(16).padStart(2,'0')).join('');
-  return { title,pages,notes,rev };
+  for (const p of pages) notes.push(await stored({book:b.id,page:p},true));
+  return { title,pages,notes };
 }
 async function buildPdf(b, source, progress = () => {}) {
   if (!window.PDFLib) await script('pdf-lib.min.js');
   const out = await PDFLib.PDFDocument.create(), font = await out.embedFont(PDFLib.StandardFonts.Helvetica);
   out.setTitle(source.title); out.setCreator('Marge');
+  // Copy each source's page tree in one pass so fonts and other resources
+  // shared by a textbook aren't embedded again for every page.
+  const nativePages = new Map();
+  for (const key of sourceKeys(source)) {
+    const blob = await host.libraryFiles.source(b.id,key);
+    const input = await PDFLib.PDFDocument.load(await blob.arrayBuffer(),{updateMetadata:false});
+    const group = source.pages.filter(p=>p.src===key);
+    const copies = await out.copyPages(input,group.map(p=>(p.pdfN ?? p.n)-1));
+    group.forEach((p,i)=>nativePages.set(p.id,copies[i]));
+  }
+
   const c = document.createElement('canvas'), ctx = c.getContext('2d');
   try {
     for (let i = 0; i < source.pages.length; i++) {
       const p = source.pages[i], items = source.notes[i].map(Ink.unpack), w = 595, h = .595*p.h;
-      const page = out.addPage([w,h]);
+      const page = out.addPage(p.src ? nativePages.get(p.id) : [w,h]);
       if (p.a) {
         const r = await fetch(await urlOf(p.a)); if (!r.ok) throw new Error('Missing page');
         const jpg = await out.embedJpg(await r.arrayBuffer());
@@ -869,13 +1007,20 @@ async function buildPdf(b, source, progress = () => {}) {
           try { page.drawText(str,{x:x*.595,y:h-y*.595,size:Math.max(.5,size*.595),font,opacity:0,rotate:PDFLib.radians(-(turn||0)/100)}); } catch {}
         }
       }
-      if (!p.a || items.length) {
+      if ((!p.a && !p.src) || items.length) {
         const k = 1.5; c.width = 1500; c.height = Math.round(k*p.h);
-        if (!p.a) ruled(p.k,ctx,c.width,c.height);
+        if (!p.a && !p.src) ruled(p.k,ctx,c.width,c.height);
         for (const t of ['hl','pen']) for (const s of items) if (s.t === t) Ink.draw(ctx,s,k);
         for (const s of items) if (s.t === 'txt') writeText(ctx,s,k);
         const pngBlob = await new Promise(ok => c.toBlob(ok,'image/png')); if (!pngBlob) throw new Error('Could not render notes');
-        const png = await out.embedPng(await pngBlob.arrayBuffer()); page.drawImage(png,{x:0,y:0,width:w,height:h});
+        const png = await out.embedPng(await pngBlob.arrayBuffer());
+        // Marge coordinates follow the visible crop box after page rotation.
+        const {x,y,width:pw,height:ph}=page.getCropBox(), angle=(page.getRotation().angle%360+360)%360;
+        const rotated=angle===90 || angle===270;
+        page.drawImage(png,{x:x+([90,180].includes(angle)?pw:0),y:y+([180,270].includes(angle)?ph:0),
+          width:rotated?ph:pw,height:rotated?pw:ph,rotate:PDFLib.degrees(angle)});
+        await png.embed();
+
         c.width = c.height = 0;
       }
       progress(i+1,source.pages.length);
@@ -883,39 +1028,6 @@ async function buildPdf(b, source, progress = () => {}) {
     }
     return new Blob([await out.save({objectsPerTick:30})],{type:'application/pdf'});
   } finally { c.width = c.height = 0; }
-}
-async function syncPdf(b, progress = () => {}) {
-  await flush();
-  if (dirty.size || !await host.preparePdf()) throw {code:'notes_pending'};
-  const source = await pdfSource(b), prior = await host.pdfInfo(b.id);
-  if (prior?.appProperties?.rev !== source.rev) {
-    const data = await buildPdf(b,source,progress);
-    // Never replace a complete PDF with a snapshot that missed a concurrent edit.
-    await flush();
-    if (dirty.size || !await host.preparePdf() || !books.includes(b) || (await pdfSource(b)).rev !== source.rev) throw {code:'pdf_changed'};
-    await host.publishPdf(b.id,source.title,data,source.rev,prior);
-  }
-  host.organize().catch(() => {});
-}
-addEventListener('online', () => { for (const b of books) queuePdf(b.id, 2000); });
-document.addEventListener('visibilitychange', () => { if (!document.hidden) armPdf(); });
-const drivePdfBtn = $('drivePdfBtn');
-if (drivePdfBtn) {
-  drivePdfBtn.hidden = !host?.publishPdf;
-  drivePdfBtn.onclick = async () => {
-    closeMenus(); const b = book;
-    if (pdfRunning) return tell('PDF update in progress','Marge is already preparing an updated PDF. Try again shortly.');
-    pdfRunning = true;
-    try {
-      status('Updating your Drive PDF…',true);
-      await syncPdf(b,(i,n) => status('Updating PDF: '+i+' / '+n,true));
-      pdfPending.delete(b.id); status('');
-      await tell('PDF is up to date','Open your Marge folder in Google Drive to see “'+b.title+'.pdf” with your notes.');
-    } catch (e) {
-      status(''); queuePdf(b.id,15000);
-      await tell('PDF update queued',e?.code === 'notes_pending' ? 'Your notes are still syncing. Marge will try again when they are saved.' : 'Marge couldn’t finish the PDF update yet. It will retry while the app is open. Your editable notes stay saved separately.');
-    } finally { pdfRunning = false; armPdf(); }
-  };
 }
 $('exportBtn').onclick = async () => {
   closeMenus(); const b = book, down = await use('downloads');
@@ -925,8 +1037,8 @@ $('exportBtn').onclick = async () => {
     await flush(); if (dirty.size) throw new Error('Notes pending');
     const data = await buildPdf(b,await pdfSource(b),(i,n) => status('Preparing page '+i+' of '+n,true));
     status('');
-    if (await ask({ title: 'Your PDF is ready', text: (data.size / 1e6).toFixed(1) + ' MB, with all your notes.', yes: 'Save' })) await down.save({ filename: b.title.replace(/[\\/:*?"<>|]/g, '-') + ' - notes.pdf', data });
-  } catch (e) { status(''); if (!/declin|cancel|abort/i.test(e?.code || '')) tell('The PDF wasn’t saved', 'Check your connection and try again.'); }
+    if (await ask({ title: 'Your PDF is ready', text: (data.size / 1e6).toFixed(1) + ' MB. Notes are visible in this PDF. Use Back up this book for editable notes.', yes: 'Save' })) await down.save({ filename: b.title.replace(/[\\/:*?"<>|]/g, '-') + ' - notes.pdf', data });
+  } catch (e) { status(''); if (!/declin|cancel|abort/i.test(e?.code || '')) tell('The PDF wasn’t saved', 'Check available storage and try again. If old data is missing, restore the backup ZIP.'); }
 };
 function writeText(ctx, s, k) {
   const fs = s.s * k, max = 480 * k, lines = []; ctx.font = fs + 'px -apple-system, system-ui, sans-serif';
@@ -934,31 +1046,6 @@ function writeText(ctx, s, k) {
   const w = Math.max(...lines.map(l => ctx.measureText(l).width)) + fs * .8, h = lines.length * fs * 1.25 + fs * .5, rtl = /[\u0590-\u08ff]/.test(s.v);
   ctx.fillStyle = 'rgba(255,250,219,.94)'; ctx.fillRect(s.x * k, s.y * k, w, h); ctx.fillStyle = s.c; ctx.textBaseline = 'middle'; ctx.direction = rtl ? 'rtl' : 'ltr';
   lines.forEach((l, i) => ctx.fillText(l, s.x * k + (rtl ? w - fs * .4 : fs * .4), s.y * k + fs * (.25 + 1.25 * (i + .5))));
-}
-
-/* ---------- changes from another device (own site only) ---------- */
-if (host) {
-  host.onstate = s => cloud(s);
-  host.onchange = async paths => {
-    if (!db) return;
-    for (const p of paths) { const m = p.match(/^books\/([^/]+)(?:$|\/ink\/)/); if (m) queuePdf(m[1]); }
-    if (paths.some(p => /^books\/[^/]+$/.test(p) || p.startsWith('state/'))) {
-      const next = (await db.collection('books').get()).docs.map(d => ({ ...JSON.parse(JSON.stringify(d.data())), id: d.id }));
-      for (const b of next) { const mine = books.find(x => x.id === b.id); if (mine) Object.assign(mine, b); else books.push(b); }
-      books = books.filter(b => next.some(x => x.id === b.id) || b === book).sort((a, b) => b.made - a.made);
-      for (const d of (await db.collection('state').get()).docs) { const s = d.data(); if (!(places[d.id]?.t >= s.t)) places[d.id] = { ...s }; }
-      if (!book) showShelf(); else if (paths.includes('books/' + book.id)) layout();
-    }
-    if (book) for (const v of views) {
-      if (!v.items || !paths.some(p => p === path(v, 0) || p.startsWith(path(v, 0) + '.'))) continue;
-      const list = await stored(v).catch(() => null); if (!list) continue;
-      if (dirty.has(v) || act?.v === v) {        // you are writing here right now: add what is new, touch nothing else
-        const fresh = list.filter(z => !v.seen.has(z)); if (!fresh.length) continue;
-        fresh.forEach(z => v.seen.add(z)); v.items = [...v.items, ...fresh.map(Ink.unpack)]; touch(v);
-      } else { v.seen = new Set(list); v.items = list.map(Ink.unpack); }
-      undoS = []; redoS = []; undone(); if (v.on && !act) { paint(v); boxes(v); }
-    }
-  };
 }
 
 /* ---------- start ---------- */
@@ -970,7 +1057,7 @@ use('user').then(async u => { if (!u) return; me = await u.me(); $('meImg').src 
     if (!db) throw 0;
     books = (await patient(() => db.collection('books').get())).docs.map(d => ({ ...JSON.parse(JSON.stringify(d.data())), id: d.id })).sort((a, b) => b.made - a.made);
     for (const d of (await db.collection('state').get().catch(() => ({ docs: [] }))).docs) { const s = d.data(); if (!(places[d.id]?.t >= s.t)) places[d.id] = { ...s }; }
-    showShelf(); await rescue(); for (const b of books) queuePdf(b.id, 5000);
-  } catch { $('loading').textContent = 'Your books couldn’t load. Check your connection, then reopen this page.' + (host ? '' : ' Make sure you’re signed in to Claude.'); }
+    showShelf(); await rescue(); if(host.hasIncompleteCache())$('legacyWarning').hidden=false;
+  } catch { $('loading').textContent = 'Your books couldn’t load. Reopen Marge or restore your backup ZIP.' + (host ? '' : ' Make sure you’re signed in to Claude.'); }
 })();
 }

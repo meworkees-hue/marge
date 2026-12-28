@@ -6,7 +6,6 @@ export const allowed = () => env('ALLOWED_EMAILS').toLowerCase().split(/[\s,]+/)
 // ALLOWED_EMAILS is a list of addresses, or * to let anyone with a Google account sign up.
 export const welcome = email => allowed().includes('*') || allowed().includes(email);
 export const ready = () => ID() && SECRET() && allowed().length && env('SESSION_SECRET').length >= 20;
-export const DRIVE = 'https://www.googleapis.com/auth/drive.file';
 
 const key = () => createHash('sha256').update(env('SESSION_SECRET')).digest();
 // The sign-in is kept in a cookie that is encrypted here and can't be read by the page.
@@ -15,7 +14,7 @@ export function open(text) { try { const b = Buffer.from(text, 'base64url'), d =
 
 export const cookies = req => Object.fromEntries((req.headers.cookie || '').split(/; */).filter(Boolean).map(c => [c.slice(0, c.indexOf('=')), c.slice(c.indexOf('=') + 1)]));
 export const cookie = (name, value, seconds) => `__Host-${name}=${value}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${seconds}`;
-export function session(req) { const s = ready() && open(cookies(req)['__Host-marge'] || ''); return s && welcome(s.user.email) ? s : null; }
+export function session(req) { const s = ready() && open(cookies(req)['__Host-marge'] || ''); return s?.user?.email && welcome(s.user.email) ? s : null; }
 export const site = req => 'https://' + (req.headers['x-forwarded-host'] || req.headers.host);
 export const back = req => (env('APP_URL').replace(/\/$/, '') || site(req)) + '/api/callback';
 export const go = (res, to) => { res.statusCode = 302; res.setHeader('Location', to); res.end(); };
