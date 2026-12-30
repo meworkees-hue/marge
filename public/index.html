@@ -127,8 +127,8 @@ body:has(#tray:not([hidden])) #again,body:has(#selbar:not([hidden])) #again{bott
 <style>
 #reader{position:relative;height:100%}
 #scroll{position:absolute;inset:0;overflow:auto;-webkit-overflow-scrolling:touch;touch-action:pan-x pan-y;overscroll-behavior:contain;overflow-anchor:none}
-#pages{padding:80px 0 170px;transform-origin:0 0;width:max-content;min-width:100%}
-.p{position:relative;margin:0 auto 12px;background:#fff;box-shadow:0 1px 4px rgba(20,25,40,.16);overflow:hidden;contain:strict;isolation:isolate}
+#pages{padding:80px 0 170px;width:max-content;min-width:100%;--page-width:1px;--page-unit:.001px}
+.p{position:relative;width:var(--page-width);height:calc(var(--page-unit) * var(--page-h));margin:0 auto 12px;background:#fff;box-shadow:0 1px 4px rgba(20,25,40,.16);overflow:hidden;contain:strict;isolation:isolate}
 .p>img,.p>canvas,.p>.tl{position:absolute;inset:0;width:100%;height:100%}
 .p>img{opacity:0;transition:opacity .3s}.p>img.in{opacity:1}
 .p>canvas.pdfPaper{mix-blend-mode:normal}

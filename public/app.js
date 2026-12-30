@@ -261,7 +261,7 @@ const COLORS = [['Black', '#15171c'], ['Blue', '#0a5fe0'], ['Green', '#2c9c40'],
 const LIGHTS = [['Yellow', '#ffd91f'], ['Green', '#7bdc6a'], ['Blue', '#72c4ff'], ['Pink', '#ff8fc2'], ['Orange', '#ffb35c'], ['Purple', '#c9a6ff']];
 const pens = Object.assign({ tool: 'pen', pen: { c: 1, w: 1 }, hl: { c: 0, w: 1 } }, JSON.parse(mem.get('pens') || '{}'));
 const WIDTHS = { pen: [1.6, 2.8, 4.6], hl: [14, 22, 34] };
-const wide = () => Math.min($('scroll').clientWidth - 16, 980) * zoom;
+const wide = () => Math.max(1, Math.min($('scroll').clientWidth - 16, 980)) * zoom;
 
 // Where you were in each book: page, and how far down it.
 const places = JSON.parse(mem.get('places') || '{}'); let placeT = null;
@@ -275,7 +275,7 @@ const sendPlace = id => { clearTimeout(placeT); if (places[id]) db.doc('state/' 
 
 async function openBook(b, fresh, at) {
   if (book && book !== b) {await flush();if(dirty.size)return tell('Save incomplete','Wait until your notes are saved before opening another book.');}
-  views.forEach(unmount); watch?.disconnect(); releaseSources(); views=[];
+  resetZoom(); views.forEach(unmount); watch?.disconnect(); releaseSources(); views=[];
   $('usePdf').hidden = !b.pages.some(p=>p.a || p.recovered) || b.pages.some(p=>p.src && !p.recovered);
   $('addMore').hidden = !localBook(b.id);
   book = b; undoS = []; redoS = []; zoom = 1; thumbsOf = {}; undone(); cloud(dirty.size ? 'wait' : 'ok');
@@ -293,15 +293,15 @@ function layout() {
   watch = new IntersectionObserver(es => es.forEach(e => e.isIntersecting ? mount(e.target.v) : unmount(e.target.v)), { root: $('scroll'), rootMargin: '90% 0px' });
   views = book.pages.map(page => {
     const v = old.get(page.id) || { page, book: book.id, items: null, box: el('div', { className: 'p' }) };
-    old.delete(page.id); v.page = page; v.box.v = v; return v;
+    old.delete(page.id); v.page = page; v.box.v = v; v.box.style.setProperty('--page-h', page.h); return v;
   });
   old.forEach(unmount);
   size(); $('pages').replaceChildren(...views.map(v => v.box)); views.forEach(v => watch.observe(v.box)); counted();
 }
-function size() { const w = wide(); views.forEach(v => { v.box.style.width = w + 'px'; v.box.style.height = Math.round(w * v.page.h / 1000) + 'px'; }); }
+function size() { const w = wide(), pages = $('pages'); pages.style.setProperty('--page-width', w + 'px'); pages.style.setProperty('--page-unit', w / 1000 + 'px'); }
 const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
-function glideTo(i) { if (calm() || !views[i]) return go(i); if (Math.abs(i - cur) > 3) go(i + (i > cur ? -1 : 1)); $('scroll').scrollTo({ top: views[i].box.offsetTop - 74, behavior: 'smooth' }); }
-function go(i) { const v = views[i]; if (v) { $('scroll').scrollTop = v.box.offsetTop - 74; $('scroll').scrollLeft = (v.box.offsetWidth - $('scroll').clientWidth) / 2; cur = i; counted(); } }
+function glideTo(i) { zoomScroll = null; if (calm() || !views[i]) return go(i); if (Math.abs(i - cur) > 3) go(i + (i > cur ? -1 : 1)); $('scroll').scrollTo({ top: views[i].box.offsetTop - 74, behavior: 'smooth' }); }
+function go(i) { const v = views[i]; if (v) { zoomScroll = null; $('scroll').scrollTop = v.box.offsetTop - 74; $('scroll').scrollLeft = (v.box.offsetWidth - $('scroll').clientWidth) / 2; cur = i; counted(); } }
 function counted() { $('count').replaceChildren(String(cur + 1), el('small', { textContent: ' / ' + views.length })); $('count').setAttribute('aria-label', 'Page ' + (cur + 1) + ' of ' + views.length + '. Go to page'); $('mark').setAttribute('aria-pressed', !!book.marks?.includes(views[cur]?.page.id)); [...$('side').children].forEach((n, i) => n.classList.toggle('on', i === cur)); }
 
 function ruled(kind, ctx, w, h) {
@@ -394,7 +394,7 @@ function fit(v) {
   x = Math.floor(x); y = Math.floor(y); W = Math.ceil(W); H = Math.ceil(H);
   v.win = { x, y, w: W, h: H, whole: W >= w - 1 && H >= h - 1 }; v.k = w * k / 1000; v.ox = x * k; v.oy = y * k;
   v.cv.width = Math.round(W * k); v.cv.height = Math.round(H * k);
-  v.cv.style.cssText = `left:${x}px;top:${y}px;width:${W}px;height:${H}px`;
+  v.cv.style.cssText = `left:${100*x/Math.max(1,w)}%;top:${100*y/Math.max(1,h)}%;width:${100*W/Math.max(1,w)}%;height:${100*H/Math.max(1,h)}%`;
 }
 function paint(v) {
   if (!v.cv) return; const ctx = v.cv.getContext('2d');
@@ -405,30 +405,29 @@ function paint(v) {
 }
 const ruler = document.createElement('canvas').getContext('2d');
 function words(v) {
-  const u = v.box.clientWidth / 1000, f = document.createDocumentFragment();
+  const f = document.createDocumentFragment();
   ruler.font = '100px sans-serif';
   for (const [s, x, y, w, size, turn] of v.words) {
     const n = el('span', { textContent: s }), real = ruler.measureText(s).width * size / 100;
-    n.style.cssText = `left:${x * u}px;top:${(y - size * .86) * u}px;font-size:${size * u}px;transform:${turn ? `rotate(${turn / 100}rad) ` : ''}scaleX(${real ? w / real : 1})`;
+    n.style.cssText = `left:calc(var(--page-unit) * ${x});top:calc(var(--page-unit) * ${y - size * .86});font-size:calc(var(--page-unit) * ${size});transform:${turn ? `rotate(${turn / 100}rad) ` : ''}scaleX(${real ? w / real : 1})`;
     f.append(n);
   }
   v.tl.replaceChildren(f);
 }
 function boxes(v) {
   v.box.querySelectorAll('.tb').forEach(n => n.remove());
-  const u = v.box.clientWidth / 1000;
   (v.items || []).forEach(s => {
     if (s.t !== 'txt') return;
     const n = el('div', { className: 'tb', textContent: s.v, dir: 'auto' });
-    n.style.cssText = `left:${s.x * u}px;top:${s.y * u}px;font-size:${s.s * u}px;color:${s.c}`;
+    n.style.cssText = `left:calc(var(--page-unit) * ${s.x});top:calc(var(--page-unit) * ${s.y});font-size:calc(var(--page-unit) * ${s.s});color:${s.c}`;
     let from = null;
-    n.onpointerdown = e => { e.stopPropagation(); n.setPointerCapture(e.pointerId); from = [e.clientX, e.clientY, 0, 0]; };
-    n.onpointermove = e => { if (!from) return; from[2] = e.clientX - from[0]; from[3] = e.clientY - from[1]; n.style.translate = from[2] + 'px ' + from[3] + 'px'; };
+    n.onpointerdown = e => { e.stopPropagation(); if (pinch) return; n.setPointerCapture(e.pointerId); from = [e.clientX, e.clientY, 0, 0]; };
+    n.onpointermove = e => { if (!from || pinch) return; from[2] = e.clientX - from[0]; from[3] = e.clientY - from[1]; n.style.translate = from[2] + 'px ' + from[3] + 'px'; };
     n.onpointercancel = () => { from = null; n.style.translate = ''; };
     n.onpointerup = () => {
-      if (!from) return; const [, , dx, dy] = from; from = null;
+      if (pinch) { from = null; n.style.translate = ''; return; } if (!from) return; const [, , dx, dy] = from; from = null;
       if (Math.hypot(dx, dy) < 6) { n.style.translate = ''; return editText(v, s); }
-      const x = Math.max(0, Math.min(1000 - n.offsetWidth / u, s.x + dx / u)), y = Math.max(0, Math.min(v.page.h - n.offsetHeight / u, s.y + dy / u));
+      const u = v.box.clientWidth / 1000, x = Math.max(0, Math.min(1000 - n.offsetWidth / u, s.x + dx / u)), y = Math.max(0, Math.min(v.page.h - n.offsetHeight / u, s.y + dy / u));
       change(v, v.items.map(o => o === s ? { ...s, x, y } : o));
     };
     v.box.append(n);
@@ -528,6 +527,7 @@ scroll.addEventListener('pointerdown', e => {
   if (mode === 'read' || act || e.button > 0) return;
   if (e.pointerType === 'touch' && mode === 'draw' && !$('finger').checked) return;
   if (pinch) return;
+  if (zoomRedraw) redrawZoom();
   const v = e.target.closest?.('.p')?.v; if (!v || !v.on || (!v.items && mode === 'draw')) return;
   e.preventDefault(); try { scroll.setPointerCapture(e.pointerId); } catch {}
   const p = spot(v, e);
@@ -600,30 +600,126 @@ function choose(v, set) {
 function unselect() { chosen?.n.remove(); chosen = null; if (mode === 'draw') $('hint').hidden = true; }
 
 /* ---------- zoom ---------- */
-let pinch = null;
-function zoomTo(z, x, y) {
-  z = Math.max(.6, Math.min(4, z)); const r = scroll.getBoundingClientRect(); x ??= r.width / 2; y ??= r.height / 2;
-  const v = views[near(y)], box = v.box.getBoundingClientRect(), fx = (x + r.left - box.left) / box.width, fy = (y + r.top - box.top) / box.height;
-  zoom = z; unselect(); size();
-  scroll.scrollLeft = v.box.offsetLeft + fx * v.box.offsetWidth - x; scroll.scrollTop = v.box.offsetTop + fy * v.box.offsetHeight - y;
-  views.forEach(w => { if (w.on) { fit(w); resizePdf(w); paint(w); boxes(w); if (w.words) words(w); } });
+// Use actual page geometry, never a CSS transform of the entire scrollable book.
+// Remember the page object and normalized location once, before the gesture.
+let pinch = null, zoomScroll = null, zoomRedraw = null, lastW = 0;
+const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
+const near = y => {
+  const at = scroll.getBoundingClientRect().top + y;
+  let lo = 0, hi = views.length - 1;
+  while (lo < hi) {
+    const m = (lo + hi + 1) >> 1;
+    if (views[m].box.getBoundingClientRect().top <= at) lo = m; else hi = m - 1;
+  }
+  return lo;
+};
+function zoomAnchor(x, y, preferred) {
+  if (!views.length) return null;
+  const r = scroll.getBoundingClientRect();
+  let i = preferred ?? near(y - r.top);
+  let v = views[i], box = v?.box.getBoundingClientRect();
+  if (!box || !box.width || !box.height) return null;
+  // In the small gap between two pages, use the nearest page edge.
+  if (preferred === undefined && y > box.bottom && views[i + 1]) {
+    const next = views[i + 1].box.getBoundingClientRect();
+    if (next.top - y < y - box.bottom) { v = views[++i]; box = next; }
+  }
+  const px = clamp(x, box.left, box.right), py = clamp(y, box.top, box.bottom);
+  return { v, fx: (px - box.left) / box.width, fy: (py - box.top) / box.height, x: px, y: py };
 }
-const near = y => { const at = scroll.scrollTop + y; let lo = 0, hi = views.length - 1; while (lo < hi) { const m = lo + hi + 1 >> 1; if (views[m].box.offsetTop <= at) lo = m; else hi = m - 1; } return lo; };
+function applyZoom(z, anchor, x = anchor?.x, y = anchor?.y) {
+  if (!anchor || !views.includes(anchor.v)) return;
+  zoom = clamp(z, .6, 4);
+  size();
+  // Reading the rect flushes the new layout, including changed page gaps,
+  // centering, scrollbar width and rounding. Correct from that actual rect.
+  let box = anchor.v.box.getBoundingClientRect();
+  const width = scroll.clientWidth;
+  if (width !== lastW) { size(); box = anchor.v.box.getBoundingClientRect(); }
+  lastW = scroll.clientWidth;
+  scroll.scrollLeft += box.left + anchor.fx * box.width - x;
+  // Read again in case a scroll position was clamped by the browser.
+  box = anchor.v.box.getBoundingClientRect();
+  scroll.scrollTop += box.top + anchor.fy * box.height - y;
+  // Ignore the synthetic scroll event from our own zoom. Real scrolling
+  // immediately clears this lock and resumes ordinary page tracking.
+  zoomScroll = { x: scroll.scrollLeft, y: scroll.scrollTop };
+  const i = views.indexOf(anchor.v);
+  if (i !== cur) { cur = i; counted(); }
+}
+function redrawZoom() {
+  clearTimeout(zoomRedraw); zoomRedraw = null;
+  if (pinch && !pinch.ended) return;
+  for (const v of views) if (v.on) { fit(v); resizePdf(v); paint(v); }
+}
+function finishZoom(immediate = false) {
+  clearTimeout(zoomRedraw);
+  if (immediate) redrawZoom(); else zoomRedraw = setTimeout(redrawZoom, 100);
+  clearTimeout(mark.t); mark.t = setTimeout(mark, 250);
+}
+function resetZoom() {
+  if (pinch?.raf) cancelAnimationFrame(pinch.raf);
+  pinch = null; zoomScroll = null;
+  clearTimeout(zoomRedraw); zoomRedraw = null;
+}
+function zoomTo(z, x, y, preferred) {
+  if (!book || pinch || act || !views.length) return;
+  const r = scroll.getBoundingClientRect();
+  const anchor = zoomAnchor(x ?? r.left + scroll.clientWidth / 2, y ?? r.top + scroll.clientHeight / 2, preferred);
+  if (!anchor) return;
+  unselect(); applyZoom(z, anchor); finishZoom();
+}
 const mid = t => [(t[0].clientX + t[1].clientX) / 2, (t[0].clientY + t[1].clientY) / 2, Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY)];
-scroll.addEventListener('touchstart', e => { if (e.touches.length === 2 && !stylus(e) && !(act?.kind === 'ink' && act.s.p.length > 6)) { if (act) { lift(); act.n?.remove(); clearTimeout(act.hold); paint(act.v); act = null; } e.preventDefault(); const m = mid(e.touches), r = $('pages').getBoundingClientRect(); pinch = { d: m[2], x: m[0], y: m[1], z: 1 }; $('pages').style.transformOrigin = (m[0] - r.left) + 'px ' + (m[1] - r.top) + 'px'; } }, { passive: false });
-scroll.addEventListener('touchmove', e => { if (!pinch || e.touches.length < 2) return; e.preventDefault(); const m = mid(e.touches); pinch.z = Math.max(.6 / zoom, Math.min(4 / zoom, m[2] / pinch.d)); pinch.mx = m[0] - pinch.x; pinch.my = m[1] - pinch.y; $('pages').style.transform = `translate(${pinch.mx}px,${pinch.my}px) scale(${pinch.z})`; }, { passive: false });
-const unpinch = e => { if (!pinch || e.touches.length > 1) return; const p = pinch; pinch = null; $('pages').style.transform = ''; const r = scroll.getBoundingClientRect(); if (p.mx !== undefined) { zoomTo(zoom * p.z, p.x - r.left, p.y - r.top); scroll.scrollLeft -= p.mx; scroll.scrollTop -= p.my; } };
-scroll.addEventListener('touchend', unpinch); scroll.addEventListener('touchcancel', unpinch);
-scroll.addEventListener('wheel', e => { if (e.ctrlKey) { e.preventDefault(); const r = scroll.getBoundingClientRect(); zoomTo(zoom * Math.exp(-e.deltaY / 200), e.clientX - r.left, e.clientY - r.top); } }, { passive: false });
-async function ease(f) {
-  f = Math.max(.6, Math.min(4, zoom * f)) / zoom; const n = $('pages'), r = n.getBoundingClientRect(), s = scroll.getBoundingClientRect();
-  if (!calm() && f !== 1) { n.style.transformOrigin = (s.left + s.width / 2 - r.left) + 'px ' + (s.top + s.height / 2 - r.top) + 'px'; await n.animate([{ transform: 'none' }, { transform: `scale(${f})` }], { duration: 230, easing: 'cubic-bezier(.3,.7,.2,1)' }).finished.catch(() => {}); }
-  zoomTo(zoom * f);
+function pinchFrame(p) {
+  if (pinch !== p || p.ended) return;
+  p.raf = 0;
+  applyZoom(p.z, p.anchor, p.anchor.x + p.dx, p.anchor.y + p.dy);
 }
-$('zin').onclick = () => ease(1.25); $('zout').onclick = () => ease(.8);
-let lastW = 0; new ResizeObserver(() => { const w = scroll.clientWidth; if (book && w && Math.abs(w - lastW) > 1) { const keepAt = cur, old = views[cur].box, f = Math.max(0, (scroll.scrollTop + 74 - old.offsetTop) / old.offsetHeight); lastW = w; size(); go(keepAt); scroll.scrollTop += f * views[keepAt].box.offsetHeight; views.forEach(v => { if (v.on) { fit(v); resizePdf(v); paint(v); boxes(v); if (v.words) words(v); } }); } }).observe(scroll);
-let settle; const refit = () => { if (act || pinch) return void (settle = setTimeout(refit, 150)); const a = scroll.scrollTop, l = scroll.scrollLeft; for (const v of views) { if (!v.on || v.win.whole) continue; const top = a - v.box.offsetTop, left = l - v.box.offsetLeft, w = v.win, W = v.box.clientWidth, H = v.box.clientHeight; if (top + scroll.clientHeight < 0 || top > H) continue; if (Math.max(0, top) < w.y || Math.max(0, left) < w.x || Math.min(H, top + scroll.clientHeight) > w.y + w.h + 1 || Math.min(W, left + scroll.clientWidth) > w.x + w.w + 1) { fit(v); paint(v); } } };
-scroll.addEventListener('scroll', () => { clearTimeout(settle); settle = setTimeout(refit, 60); if (!views.length || pinch) return; clearTimeout(mark.t); mark.t = setTimeout(mark, 250); const i = near(scroll.clientHeight * .4); if (i !== cur) { cur = i; counted(); } if (!$('card').hidden) $('card').hidden = true; }, { passive: true });
+scroll.addEventListener('touchstart', e => {
+  if (pinch && !pinch.ended) { if (e.cancelable) e.preventDefault(); return; }
+  if (e.touches.length !== 2 || stylus(e) || act?.kind === 'ink' && act.s.p.length > 6 || !book) return;
+  if (e.cancelable) e.preventDefault();
+  const [x,y,d] = mid(e.touches), anchor = zoomAnchor(x,y);
+  if (!anchor || d < 1) return;
+  if (act) { lift(); act.n?.remove(); clearTimeout(act.hold); if (act.kind === 'erase') act.v.items = act.before; paint(act.v); act = null; }
+  unselect(); clearTimeout(mark.t); clearTimeout(zoomRedraw);
+  pinch = { anchor, x, y, d, start: zoom, z: zoom, dx: 0, dy: 0, raf: 0, ended: false };
+}, { passive: false });
+scroll.addEventListener('touchmove', e => {
+  const p = pinch; if (!p) return;
+  // Don't let the remaining finger start a native pan after one lifts.
+  if (e.cancelable) e.preventDefault();
+  if (p.ended || e.touches.length !== 2) return;
+  const [x,y,d] = mid(e.touches);
+  p.z = clamp(p.start * d / p.d, .6, 4); p.dx = x - p.x; p.dy = y - p.y;
+  if (!p.raf) p.raf = requestAnimationFrame(() => pinchFrame(p));
+}, { passive: false });
+function unpinch(e) {
+  const p = pinch; if (!p || e.touches.length >= 2 && e.type !== 'touchcancel') return;
+  if (e.cancelable) e.preventDefault();
+  if (!p.ended) {
+    if (p.raf) cancelAnimationFrame(p.raf);
+    pinchFrame(p); p.ended = true;
+    finishZoom(true);
+  }
+  if (!e.touches.length || e.type === 'touchcancel') pinch = null;
+}
+scroll.addEventListener('touchend', unpinch, { passive: false });
+scroll.addEventListener('touchcancel', unpinch, { passive: false });
+scroll.addEventListener('wheel', e => {
+  if (!e.ctrlKey) return;
+  e.preventDefault(); zoomTo(zoom * Math.exp(-e.deltaY / 200), e.clientX, e.clientY);
+}, { passive: false });
+$('zin').onclick = () => zoomTo(zoom * 1.25, undefined, undefined, cur);
+$('zout').onclick = () => zoomTo(zoom * .8, undefined, undefined, cur);
+new ResizeObserver(() => {
+  const w = scroll.clientWidth;
+  if (!book || !views.length || pinch || !w || Math.abs(w - lastW) <= 1) return;
+  const r=scroll.getBoundingClientRect(), anchor=zoomAnchor(r.left + w / 2, r.top + scroll.clientHeight * .4, cur);
+  if (anchor) { applyZoom(zoom, anchor); finishZoom(); }
+}).observe(scroll);
+let settle; const refit = () => { if (act || pinch || zoomRedraw) return void (settle = setTimeout(refit, 150)); const a = scroll.scrollTop, l = scroll.scrollLeft; for (const v of views) { if (!v.on || v.win.whole) continue; const top = a - v.box.offsetTop, left = l - v.box.offsetLeft, w = v.win, W = v.box.clientWidth, H = v.box.clientHeight; if (top + scroll.clientHeight < 0 || top > H) continue; if (Math.max(0, top) < w.y || Math.max(0, left) < w.x || Math.min(H, top + scroll.clientHeight) > w.y + w.h + 1 || Math.min(W, left + scroll.clientWidth) > w.x + w.w + 1) { fit(v); paint(v); } } };
+scroll.addEventListener('scroll', () => { clearTimeout(settle); settle = setTimeout(refit, 60); if (!views.length || pinch) return; if (zoomScroll && Math.abs(scroll.scrollTop - zoomScroll.y) < 1 && Math.abs(scroll.scrollLeft - zoomScroll.x) < 1) return; zoomScroll = null; clearTimeout(mark.t); mark.t = setTimeout(mark, 250); const i = near(scroll.clientHeight * .4); if (i !== cur) { cur = i; counted(); } if (!$('card').hidden) $('card').hidden = true; }, { passive: true });
 
 /* ---------- modes and tray ---------- */
 function setMode(m) {
@@ -861,7 +957,7 @@ $('finger').checked = mem.get('finger') === '1'; $('finger').onchange = () => { 
 $('lang').value = mem.get('lang') || 'English'; $('lang').onchange = () => mem.set('lang', $('lang').value);
 $('back').onclick = async () => {
   closeMenus(); clearTimeout(mark.t); mark(); setMode('read'); const b = book; sendPlace(b.id); await flush();     // saving carries on while the shelf opens
-  await glide(views[cur]?.box, () => { const left = views; views = []; book = null; left.forEach(unmount); releaseSources(); watch.disconnect(); $('pages').replaceChildren(); $('reader').hidden = true; $('shelf').hidden = false; showShelf(); }, () => $('books').children[books.indexOf(b)]?.querySelector('.cover'));
+  await glide(views[cur]?.box, () => { const left = views; resetZoom(); views = []; book = null; left.forEach(unmount); releaseSources(); watch.disconnect(); $('pages').replaceChildren(); $('reader').hidden = true; $('shelf').hidden = false; showShelf(); }, () => $('books').children[books.indexOf(b)]?.querySelector('.cover'));
 };
 addEventListener('keydown', e => { if (!book || document.querySelector('dialog[open]')) return; if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); (e.shiftKey ? $('redo') : $('undo')).click(); } });
 

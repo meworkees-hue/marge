@@ -1,0 +1,108 @@
+// Regression tests for the actual reader gesture code with a deterministic
+// model of a scroll container, variable-size pages and browser scroll clamping.
+// Run: node --test tests/zoom-anchor.test.cjs
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const app = fs.readFileSync(path.join(__dirname, '../public/app.js'), 'utf8');
+const zoomCode = app.slice(app.indexOf('/* ---------- zoom ---------- */'), app.indexOf('/* ---------- modes and tray ---------- */'));
+const sizeCode = app.match(/const wide = .*?;\n/)[0] + app.match(/function size\(\) \{[^\n]+\}/)[0];
+
+function reader() {
+  const handlers = {}, frames = new Map(), buttons = { zin:{}, zout:{}, card:{hidden:true} };
+  let sw = 820, sh = 1050, left = 0, top = 0, pageWidth = 804, serial = 0, resize;
+  // Include landscape, portrait, and different sized imported note pages.
+  const heights = Array.from({length:226}, (_,i) => [1414,1500,710,1300,1450,1600][i%6]);
+  const contentHeight = () => 80 + 170 + heights.reduce((n,h)=> n + pageWidth*h/1000 + 12,0);
+  const clamp = (n, max) => Math.max(0, Math.min(max,n));
+  const scroll = {
+    get clientWidth(){return sw}, get clientHeight(){return sh},
+    get scrollLeft(){left=clamp(left,Math.max(0,pageWidth-sw));return left},
+    set scrollLeft(x){left=clamp(x,Math.max(0,pageWidth-sw))},
+    get scrollTop(){top=clamp(top,Math.max(0,contentHeight()-sh));return top},
+    set scrollTop(y){top=clamp(y,Math.max(0,contentHeight()-sh))},
+    getBoundingClientRect(){return {left:20,top:15,width:sw,height:sh,right:20+sw,bottom:15+sh}},
+    addEventListener(name,fn){handlers[name]=fn}
+  };
+  const views = heights.map((h,i) => ({on:false,page:{id:'p'+i,h},box:{
+    getBoundingClientRect(){
+      const width=pageWidth,height=pageWidth*h/1000,
+        x=20+Math.max(0,(sw-width)/2)-scroll.scrollLeft,
+        y=15+80+heights.slice(0,i).reduce((n,j)=>n+pageWidth*j/1000+12,0)-scroll.scrollTop;
+      return {left:x,top:y,width,height,right:x+width,bottom:y+height};
+    }
+  }}));
+  const $ = id => id==='scroll'?scroll:id==='pages'?{style:{setProperty(key,value){if(key==='--page-width'){pageWidth=parseFloat(value);void scroll.scrollTop;void scroll.scrollLeft;}}}}:buttons[id];
+  const api = new Function('$','scroll','views','ResizeObserver','requestAnimationFrame','cancelAnimationFrame','setTimeout','clearTimeout',`
+    let book={}, zoom=1,cur=0,act=null;
+    const unselect=()=>{},counted=()=>{},fit=()=>{},resizePdf=()=>{},paint=()=>{},lift=()=>{},stylus=()=>false,mark=()=>{};
+    ${sizeCode}
+    ${zoomCode}
+    lastW=scroll.clientWidth;size();
+    return {zoomAnchor,applyZoom,zoomTo,resetZoom,near,get current(){return cur},get factor(){return zoom},get active(){return !!pinch},setCurrent(i){cur=i}};
+  `)($,scroll,views,class{constructor(fn){resize=fn}observe(){}},fn=>{frames.set(++serial,fn);return serial},id=>frames.delete(id),()=>++serial,()=>{});
+  function dispatch(type,touches=[],extras={}){
+    const e={type,touches,changedTouches:touches,cancelable:true,preventDefault(){this.prevented=true},...extras};
+    handlers[type](e);return e;
+  }
+  const touches=(x,y,d)=>[{clientX:x-d/2,clientY:y},{clientX:x+d/2,clientY:y}];
+  const frame=()=>{const f=[...frames.values()];frames.clear();f.forEach(fn=>fn())};
+  function locate(i,f=.4,screenY=500){
+    const box=views[i].box.getBoundingClientRect(); scroll.scrollTop+=box.top+f*box.height-screenY;
+    api.setCurrent(i);
+  }
+  function check(anchor,x=anchor.x,y=anchor.y){
+    const b=anchor.v.box.getBoundingClientRect();
+    assert.ok(Math.abs(b.top+anchor.fy*b.height-y)<.01,'vertical anchor must not shift');
+    if (b.width>scroll.clientWidth && x>=b.left && x<=b.right)
+      assert.ok(Math.abs(b.left+anchor.fx*b.width-x)<.01,'horizontal anchor must not shift');
+    assert.equal(api.current,views.indexOf(anchor.v));
+  }
+  return {api,views,scroll,locate,check,dispatch,touches,frame,buttons,resizeTo(w){sw=w;resize()}};
+}
+
+test('repeated large zooms retain the exact page and vertical location, including page 200',()=>{
+  const r=reader();
+  for(const i of [1,32,115,199,225]){
+    r.api.zoomTo(1);r.locate(i,.38); const a=r.api.zoomAnchor(430,500,i);
+    for(const z of [2.4,4,1.8,.65,1,3.2,1.2]){
+      r.api.applyZoom(z,a);r.check(a);r.dispatch('scroll');assert.equal(r.api.current,i);
+    }
+  }
+});
+test('pinch start captures one page; intermediate frames and release use that same point',()=>{
+  const r=reader();r.locate(162,.6);
+  const a=r.api.zoomAnchor(430,500);
+  assert.ok(r.dispatch('touchstart',r.touches(430,500,140)).prevented);
+  r.dispatch('touchmove',r.touches(465,530,350));r.frame();
+  r.check(a,a.x+35,a.y+30);
+  r.dispatch('touchmove',r.touches(425,490,260));
+  // Release before next animation frame; final gesture still commits.
+  r.dispatch('touchend',[{clientX:425,clientY:490}]);
+  r.check(a,a.x-5,a.y-10);assert.ok(r.api.active);
+  assert.ok(r.dispatch('touchmove',[{clientX:425,clientY:900}]).prevented);
+  r.dispatch('touchend',[]);assert.ok(!r.api.active);
+  r.dispatch('scroll');assert.equal(r.api.current,162);
+});
+test('zoom out at end of book does not reselect after browser clamps old scrollTop',()=>{
+  const r=reader();r.api.zoomTo(4);r.locate(225,.8,650);
+  const a=r.api.zoomAnchor(430,650,225);
+  r.dispatch('touchstart',r.touches(430,650,400));
+  r.dispatch('touchmove',r.touches(430,650,60));r.frame();
+  r.dispatch('touchend',[]);r.dispatch('scroll');
+  assert.equal(r.api.current,225);assert.equal(r.api.factor,.6);
+  const rect=a.v.box.getBoundingClientRect();assert.ok(rect.top<1065 && rect.bottom>15);
+});
+test('buttons retain current page, wheel retains the page under pointer, normal scrolling resumes',()=>{
+  const r=reader();r.locate(120,.5);
+  r.buttons.zin.onclick();r.dispatch('scroll');assert.equal(r.api.current,120);
+  r.buttons.zout.onclick();r.dispatch('scroll');assert.equal(r.api.current,120);
+  const a=r.api.zoomAnchor(430,500);
+  r.dispatch('wheel',[],{ctrlKey:true,deltaY:-150,clientX:430,clientY:500});r.check(a);
+  r.scroll.scrollTop+=r.scroll.clientHeight*3;r.dispatch('scroll');
+  assert.notEqual(r.api.current,120);assert.equal(r.api.current,r.api.near(r.scroll.clientHeight*.4));
+});
+test('viewport resizing preserves the selected page',()=>{
+  const r=reader();r.locate(82,.7);r.resizeTo(1040);r.dispatch('scroll');assert.equal(r.api.current,82);
+});

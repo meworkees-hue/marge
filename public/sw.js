@@ -1,5 +1,5 @@
 /* Lets Marge open without a connection: newest version when online, the saved copy when not. */
-const NAME = 'marge-local-v4';
+const NAME = 'marge-local-v5';
 self.addEventListener('install', e => e.waitUntil(caches.open(NAME).then(c => c.addAll(['/', '/boot.js', '/peek.js', '/grain.png', '/host.js', '/app.js', '/verbs.js', '/verbs.json', '/ink.js', '/zip.js', '/pdf.min.js', '/pdf.worker.min.js', '/pdf-lib.min.js', '/icon-192.png'])).then(() => self.skipWaiting())));
 self.addEventListener('activate', e => e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith("marge-")&&k!==NAME).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));
 self.addEventListener('fetch', e => {
