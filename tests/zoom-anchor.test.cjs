@@ -11,6 +11,7 @@ const sizeCode = app.match(/const wide = .*?;\n/)[0] + app.match(/function size\
 
 function reader() {
   const handlers = {}, frames = new Map(), buttons = { zin:{}, zout:{}, card:{hidden:true} };
+  const saves=[];
   let sw = 820, sh = 1050, left = 0, top = 0, pageWidth = 804, serial = 0, resize;
   // Include landscape, portrait, and different sized imported note pages.
   const heights = Array.from({length:226}, (_,i) => [1414,1500,710,1300,1450,1600][i%6]);
@@ -34,14 +35,15 @@ function reader() {
     }
   }}));
   const $ = id => id==='scroll'?scroll:id==='pages'?{style:{setProperty(key,value){if(key==='--page-width'){pageWidth=parseFloat(value);void scroll.scrollTop;void scroll.scrollLeft;}}}}:buttons[id];
-  const api = new Function('$','scroll','views','ResizeObserver','requestAnimationFrame','cancelAnimationFrame','setTimeout','clearTimeout',`
+  const api = new Function('$','scroll','views','ResizeObserver','requestAnimationFrame','cancelAnimationFrame','setTimeout','clearTimeout','saves',`
     let book={}, zoom=1,cur=0,act=null;
     const unselect=()=>{},counted=()=>{},fit=()=>{},resizePdf=()=>{},paint=()=>{},lift=()=>{},stylus=()=>false,mark=()=>{};
+    const change=(v,items)=>{v.items=items;saves.push(items)};
     ${sizeCode}
     ${zoomCode}
     lastW=scroll.clientWidth;size();
     return {zoomAnchor,applyZoom,zoomTo,resetZoom,near,get current(){return cur},get factor(){return zoom},get active(){return !!pinch},setCurrent(i){cur=i}};
-  `)($,scroll,views,class{constructor(fn){resize=fn}observe(){}},fn=>{frames.set(++serial,fn);return serial},id=>frames.delete(id),()=>++serial,()=>{});
+  `)($,scroll,views,class{constructor(fn){resize=fn}observe(){}},fn=>{frames.set(++serial,fn);return serial},id=>frames.delete(id),()=>++serial,()=>{},saves);
   function dispatch(type,touches=[],extras={}){
     const e={type,touches,changedTouches:touches,cancelable:true,preventDefault(){this.prevented=true},...extras};
     handlers[type](e);return e;
@@ -59,7 +61,20 @@ function reader() {
       assert.ok(Math.abs(b.left+anchor.fx*b.width-x)<.01,'horizontal anchor must not shift');
     assert.equal(api.current,views.indexOf(anchor.v));
   }
-  return {api,views,scroll,locate,check,dispatch,touches,frame,buttons,resizeTo(w){sw=w;resize()}};
+  function noteAt(i,s){
+    const v=views[i];v.on=true;v.items=[s];
+    const get=(k,f)=>parseFloat(n.style[k]?.match(/\* ([0-9.]+)/)?.[1]||f);
+    const unit=()=>v.box.getBoundingClientRect().width/1000;
+    const n={noteStroke:s,isConnected:true,style:{},cancelNoteDrag(){},
+      get offsetWidth(){return Math.min(480,get('fontSize',s.s)*5)*unit()},
+      get offsetHeight(){return get('fontSize',s.s)*1.75*unit()},
+      getBoundingClientRect(){const b=v.box.getBoundingClientRect(),u=unit(),x=b.left+get('left',s.x)*u,y=b.top+get('top',s.y)*u;return {left:x,top:y,right:x+this.offsetWidth,bottom:y+this.offsetHeight,width:this.offsetWidth,height:this.offsetHeight}}
+    };
+    v.box.querySelectorAll=()=>[n];
+    v.win={whole:true};
+    return n;
+  }
+  return {api,views,scroll,locate,check,dispatch,touches,frame,buttons,noteAt,saves,resizeTo(w){sw=w;resize()}};
 }
 
 test('repeated large zooms retain the exact page and vertical location, including page 200',()=>{
@@ -105,4 +120,30 @@ test('buttons retain current page, wheel retains the page under pointer, normal 
 });
 test('viewport resizing preserves the selected page',()=>{
   const r=reader();r.locate(82,.7);r.resizeTo(1040);r.dispatch('scroll');assert.equal(r.api.current,82);
+});
+
+test('pinching a page note previews only its size and commits one undoable save',()=>{
+  const r=reader();r.locate(42,.4);
+  const old={t:'txt',x:450,y:560,s:17,v:'heureux',c:'#00f',z:'stale'};
+  const n=r.noteAt(42,old), rect=n.getBoundingClientRect(), x=rect.left+rect.width/2,y=rect.top+rect.height/2;
+  const top=r.scroll.scrollTop,left=r.scroll.scrollLeft;
+  r.dispatch('touchstart',r.touches(x,y,45));
+  r.dispatch('touchmove',r.touches(x,y,90));r.frame();
+  assert.equal(r.api.factor,1);assert.equal(r.scroll.scrollTop,top);assert.equal(r.scroll.scrollLeft,left);
+  assert.match(n.style.fontSize,/34\)$/);assert.equal(r.saves.length,0);
+  r.dispatch('touchend',[{clientX:x,clientY:y}]);r.dispatch('touchend',[]);
+  assert.equal(r.saves.length,1);assert.equal(r.views[42].items[0].s,34);assert.equal(r.views[42].items[0].z,null);
+  assert.equal(old.s,17);assert.equal(r.api.current,42);
+});
+test('a cancelled resize leaves the old editable note unchanged',()=>{
+  const r=reader();r.locate(42,.4);const s={t:'txt',s:17,x:450,y:560,v:'content'};
+  const n=r.noteAt(42,s),b=n.getBoundingClientRect(),x=b.left+b.width/2,y=b.top+b.height/2;
+  r.dispatch('touchstart',r.touches(x,y,40));r.dispatch('touchmove',r.touches(x,y,80));r.frame();r.dispatch('touchcancel',[]);
+  assert.match(n.style.fontSize,/17\)$/);assert.equal(r.views[42].items[0],s);assert.equal(r.saves.length,0);assert.equal(r.api.factor,1);
+});
+test('a wide page pinch near a note still zooms the PDF, not the note',()=>{
+  const r=reader();r.locate(42,.4);const s={t:'txt',s:17,x:450,y:560,v:'content'};
+  const n=r.noteAt(42,s),b=n.getBoundingClientRect(),x=b.left+b.width/2,y=b.top+b.height/2;
+  r.dispatch('touchstart',r.touches(x,y,220));r.dispatch('touchmove',r.touches(x,y,330));r.frame();r.dispatch('touchend',[]);
+  assert.equal(r.api.factor,1.5);assert.equal(r.saves.length,0);assert.equal(r.views[42].items[0],s);assert.equal(r.api.current,42);
 });

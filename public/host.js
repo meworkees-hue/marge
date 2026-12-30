@@ -107,6 +107,11 @@ window.MargeHost = (() => {
   }
 
 
+  async function synonyms(text, lemma, signal) {
+    const r=await fetch('/api/synonyms',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text,lemma}),signal});
+    if(!r.ok)throw Error('Dictionary unavailable');
+    return r.json();
+  }
   async function explain(tell) {
     return tell('Saved on this device','Marge saves one PDF and the editable notes in this browser. Keep a backup ZIP in Files or on another device before clearing website data.');
   }
@@ -139,5 +144,5 @@ window.MargeHost = (() => {
     navigator.storage?.persist?.().catch(()=>{});
   })();
   if('serviceWorker' in navigator)addEventListener('load',()=>navigator.serviceWorker.register('/sw.js').catch(()=>{}));
-  return {use:async n=>{await ready;return {db,assets,downloads,user}[n]||null;},url,translate,explain,account,libraryFiles,hasIncompleteCache:()=>missing};
+  return {use:async n=>{await ready;return {db,assets,downloads,user}[n]||null;},url,translate,synonyms,explain,account,libraryFiles,hasIncompleteCache:()=>missing};
 })();

@@ -179,6 +179,11 @@ body:has(#tray:not([hidden])) #again,body:has(#selbar:not([hidden])) #again{bott
 #selbar .t{font-size:20px;font-weight:600}
 #hint{position:absolute;left:50%;bottom:26px;transform:translateX(-50%);border-radius:26px;padding:13px 22px;font-weight:500;white-space:nowrap}
 #card{position:absolute;width:min(370px,calc(100% - 24px));border-radius:28px;padding:18px 20px 20px;background:rgba(255,255,255,.95);z-index:4}
+#card{max-height:calc(100% - 168px);overflow-y:auto;overscroll-behavior:contain}
+#syn{border-top:1px solid var(--line);margin:10px 0 12px;padding-top:10px}
+#synSource{font-size:12px;color:var(--soft)}
+#synBase{font-size:12px}
+#synPut{font-size:14px;min-height:34px;padding:7px 12px}
 #card h3{margin:0;font-size:15px;font-weight:500;color:var(--soft)}
 #card p{margin:3px 0 12px;font-weight:500;max-height:120px;overflow:auto;overflow-wrap:anywhere}
 #card h3+p[dir]{max-height:200px}
@@ -251,6 +256,7 @@ body:has(#tray:not([hidden])) #again,body:has(#selbar:not([hidden])) #again{bott
     <button class="i x" id="cardX" aria-label="Close"><svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"/></svg></button>
     <h3>French</h3><p id="src" lang="fr"></p><hr>
     <h3 id="toLang">English</h3><p id="out" dir="auto" aria-live="polite"></p>
+    <div id="syn" hidden><div style="display:flex;align-items:baseline;justify-content:space-between;gap:6px"><h3>French synonyms<span id="synBase"></span></h3><a id="synSource" hidden target="_blank" rel="noopener noreferrer">Wiktionnaire</a></div><p id="synOut" lang="fr" aria-live="polite"></p><button class="sec" id="synPut" hidden>Write synonyms on page</button></div>
     <button class="big" id="put">Write it on the page</button>
     <div class="row"><button class="sec" id="listen">Listen</button><button class="sec" id="keep">Save word</button></div>
     <div id="vs" hidden><h3>Conjugate</h3><div class="chips" id="vsIn"></div></div>
