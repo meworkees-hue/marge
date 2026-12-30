@@ -10,7 +10,8 @@ const zoomCode = app.slice(app.indexOf('/* ---------- zoom ---------- */'), app.
 const sizeCode = app.match(/const wide = .*?;\n/)[0] + app.match(/function size\(\) \{[^\n]+\}/)[0];
 
 function reader() {
-  const handlers = {}, frames = new Map(), buttons = { zin:{}, zout:{}, card:{hidden:true} };
+  let undos=0,now=0;
+  const handlers = {}, frames = new Map(), buttons = { zin:{}, zout:{}, card:{hidden:true},undo:{click(){undos++}} };
   const saves=[];
   let sw = 820, sh = 1050, left = 0, top = 0, pageWidth = 804, serial = 0, resize;
   // Include landscape, portrait, and different sized imported note pages.
@@ -36,19 +37,19 @@ function reader() {
   }}));
   const $ = id => id==='scroll'?scroll:id==='pages'?{style:{setProperty(key,value){if(key==='--page-width'){pageWidth=parseFloat(value);void scroll.scrollTop;void scroll.scrollLeft;}}}}:buttons[id];
   const api = new Function('$','scroll','views','ResizeObserver','requestAnimationFrame','cancelAnimationFrame','setTimeout','clearTimeout','saves',`
-    let book={}, zoom=1,cur=0,act=null;
-    const unselect=()=>{},counted=()=>{},fit=()=>{},resizePdf=()=>{},paint=()=>{},lift=()=>{},stylus=()=>false,mark=()=>{};
+    let book={}, zoom=1,cur=0,act=null,activePen=false;
+    const unselect=()=>{},counted=()=>{},fit=()=>{},resizePdf=()=>{},paint=()=>{},lift=()=>{},stylus=e=>e.changedTouches.some(t=>t.touchType==='stylus'),mark=()=>{};
     const change=(v,items)=>{v.items=items;saves.push(items)};
     ${sizeCode}
     ${zoomCode}
     lastW=scroll.clientWidth;size();
-    return {zoomAnchor,applyZoom,zoomTo,resetZoom,near,get current(){return cur},get factor(){return zoom},get active(){return !!pinch},setCurrent(i){cur=i}};
+    return {zoomAnchor,applyZoom,zoomTo,resetZoom,near,get current(){return cur},get factor(){return zoom},get active(){return !!pinch},setCurrent(i){cur=i},setPen(b){activePen=b}};
   `)($,scroll,views,class{constructor(fn){resize=fn}observe(){}},fn=>{frames.set(++serial,fn);return serial},id=>frames.delete(id),()=>++serial,()=>{},saves);
   function dispatch(type,touches=[],extras={}){
-    const e={type,touches,changedTouches:touches,cancelable:true,preventDefault(){this.prevented=true},...extras};
+    const e={type,touches,changedTouches:touches,timeStamp:now+=16,cancelable:true,preventDefault(){this.prevented=true},...extras};
     handlers[type](e);return e;
   }
-  const touches=(x,y,d)=>[{clientX:x-d/2,clientY:y},{clientX:x+d/2,clientY:y}];
+  const touches=(x,y,d)=>[{identifier:1,clientX:x-d/2,clientY:y},{identifier:2,clientX:x+d/2,clientY:y}];
   const frame=()=>{const f=[...frames.values()];frames.clear();f.forEach(fn=>fn())};
   function locate(i,f=.4,screenY=500){
     const box=views[i].box.getBoundingClientRect(); scroll.scrollTop+=box.top+f*box.height-screenY;
@@ -74,7 +75,7 @@ function reader() {
     v.win={whole:true};
     return n;
   }
-  return {api,views,scroll,locate,check,dispatch,touches,frame,buttons,noteAt,saves,resizeTo(w){sw=w;resize()}};
+  return {api,views,scroll,locate,check,dispatch,touches,frame,buttons,noteAt,saves,get undos(){return undos},wait(ms){now+=ms},resizeTo(w){sw=w;resize()}};
 }
 
 test('repeated large zooms retain the exact page and vertical location, including page 200',()=>{
@@ -146,4 +147,64 @@ test('a wide page pinch near a note still zooms the PDF, not the note',()=>{
   const n=r.noteAt(42,s),b=n.getBoundingClientRect(),x=b.left+b.width/2,y=b.top+b.height/2;
   r.dispatch('touchstart',r.touches(x,y,220));r.dispatch('touchmove',r.touches(x,y,330));r.frame();r.dispatch('touchend',[]);
   assert.equal(r.api.factor,1.5);assert.equal(r.saves.length,0);assert.equal(r.views[42].items[0],s);assert.equal(r.api.current,42);
+});
+
+function threeAt(x=430,y=500){return [0,1,2].map((i)=>({identifier:i+1,clientX:x+(i-1)*32,clientY:y}));}
+function tripleTap(r,pts=threeAt()){
+  // Real touch devices often deliver the three touches one at a time.
+  r.dispatch('touchstart',pts.slice(0,1));
+  r.dispatch('touchstart',pts.slice(0,2));
+  assert.ok(r.dispatch('touchstart',pts).prevented);
+  r.dispatch('touchend',pts.slice(0,2),{changedTouches:[pts[2]]});
+  r.dispatch('touchend',pts.slice(0,1),{changedTouches:[pts[1]]});
+  r.dispatch('touchend',[],{changedTouches:[pts[0]]});
+}
+test('three-finger double tap undoes once, without changing zoom, page or scroll',()=>{
+  const r=reader();r.locate(88,.5);
+  const a=r.scroll.scrollTop;
+  tripleTap(r);assert.equal(r.undos,0);
+  r.wait(100);tripleTap(r);
+  assert.equal(r.undos,1);assert.equal(r.api.factor,1);assert.equal(r.scroll.scrollTop,a);assert.equal(r.api.current,88);assert.equal(r.api.active,false);
+  r.wait(100);tripleTap(r);assert.equal(r.undos,1);
+});
+test('a third finger cancels a preview resize without committing a note edit',()=>{
+  const r=reader();r.locate(42,.4);
+  const s={t:'txt',s:17,x:450,y:560,v:'content'};
+  const n=r.noteAt(42,s),b=n.getBoundingClientRect(),x=b.left+b.width/2,y=b.top+b.height/2;
+  const pts=threeAt(x,y);
+  r.dispatch('touchstart',pts.slice(0,2));
+  const shifted=pts.slice(0,2).map((p,i)=>({...p,clientX:p.clientX+(i?5:-5)}));
+  r.dispatch('touchmove',shifted);r.frame();
+  r.dispatch('touchstart',[...shifted,pts[2]]);
+  r.dispatch('touchend',[],{changedTouches:pts});
+  r.wait(80);tripleTap(r,pts);
+  assert.equal(r.saves.length,0);assert.equal(r.views[42].items[0],s);assert.equal(r.undos,1);assert.match(n.style.fontSize,/17\)$/);
+});
+test('a third finger cancels a tiny in-progress page pinch and restores its exact position',()=>{
+  const r=reader();r.locate(162,.6);const top=r.scroll.scrollTop,pts=threeAt();
+  r.dispatch('touchstart',pts.slice(0,2));
+  const shifted=pts.slice(0,2).map((p,i)=>({...p,clientX:p.clientX+(i?5:-5)}));
+  r.dispatch('touchmove',shifted);r.frame();assert.ok(r.api.factor>1);
+  r.dispatch('touchstart',[...shifted,pts[2]]);r.dispatch('touchend',[],{changedTouches:pts});
+  assert.equal(r.api.factor,1);assert.equal(r.scroll.scrollTop,top);assert.equal(r.api.current,162);assert.equal(r.undos,0);
+});
+test('slow, moving, cancelled, and four-finger touches do not trigger undo',()=>{
+  const r=reader();r.locate(8,.4);const pts=threeAt();
+  tripleTap(r);r.wait(700);tripleTap(r);assert.equal(r.undos,0);
+  r.dispatch('touchstart',pts);r.wait(400);r.dispatch('touchend',[],{changedTouches:pts});
+  tripleTap(r);assert.equal(r.undos,0);
+  r.dispatch('touchstart',pts);r.dispatch('touchmove',pts.map(p=>({...p,clientY:p.clientY+60})));r.dispatch('touchend',[],{changedTouches:pts});
+  tripleTap(r);assert.equal(r.undos,0);
+  r.dispatch('touchstart',pts);r.dispatch('touchcancel',[],{changedTouches:pts});tripleTap(r);assert.equal(r.undos,0);
+  const four=[...pts,{identifier:4,clientX:550,clientY:500}];r.dispatch('touchstart',four);r.dispatch('touchend',[],{changedTouches:four});tripleTap(r);assert.equal(r.undos,0);
+});
+test('a Pencil contact or an ordinary finger tap between taps cannot trigger undo',()=>{
+  const r=reader();r.locate(8,.4);const pts=threeAt();
+  tripleTap(r);r.api.setPen(true);r.dispatch('touchstart',pts);r.dispatch('touchend',[],{changedTouches:pts});r.api.setPen(false);
+  tripleTap(r);assert.equal(r.undos,0);
+  r.dispatch('touchstart',[pts[0]]);r.dispatch('touchend',[],{changedTouches:[pts[0]]});
+  tripleTap(r);assert.equal(r.undos,0);
+  const pen={...pts[0],touchType:'stylus'};
+  r.dispatch('touchstart',[pen]);r.dispatch('touchend',[],{changedTouches:[pen]});
+  tripleTap(r);assert.equal(r.undos,0);
 });

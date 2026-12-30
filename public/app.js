@@ -518,13 +518,15 @@ $('undo').onclick = () => step(undoS, redoS, 1); $('redo').onclick = () => step(
 /* ---------- pen ---------- */
 const scroll = $('scroll');
 const spot = (v, e) => { const r = v.box.getBoundingClientRect(), u = 1000 / r.width; return [(e.clientX - r.left) * u, (e.clientY - r.top) * u, e.pointerType === 'pen' ? e.pressure || .3 : .5]; };
-let act = null, chosen = null, live = null;
+let act = null, chosen = null, live = null, activePen = false;
 const stylus = e => [...e.changedTouches].some(t => t.touchType === 'stylus');
 // The Pencil writes, fingers scroll.
 for (const n of ['touchstart', 'touchmove']) scroll.addEventListener(n, e => { if (mode !== 'read' && (stylus(e) || (e.touches.length === 1 && ($('finger').checked || mode === 'box')))) e.preventDefault(); }, { passive: false });
 
 scroll.addEventListener('pointerdown', e => {
-  closeMenus();
+  if (e.pointerType !== 'touch') previousTriple = null;
+  if (e.pointerType === 'pen') activePen = true;
+  closeMenus(); if (mode === 'draw' && !$('tray').hidden) setTray(false);
   if (mode === 'read' || act || e.button > 0) return;
   if (e.pointerType === 'touch' && mode === 'draw' && !$('finger').checked) return;
   if (pinch) return;
@@ -573,6 +575,7 @@ function trace(p) { const c = live.getContext('2d'), k = live.k; c.setLineDash([
 function rub(a, p) { const left = a.v.items.filter(s => !Ink.near(s, p[0], p[1], 7)); if (left.length !== a.v.items.length) { a.v.items = left; paint(a.v); } }
 
 function finish(e) {
+  if (e.pointerType === 'pen') activePen = false;
   if (!act || e.pointerId !== act.id) return;
   const a = act; act = null; clearTimeout(a.hold); const v = a.v, cancel = e.type === 'pointercancel';
   if (a.kind === 'ink') {
@@ -596,7 +599,7 @@ function choose(v, set) {
   const n = v.box.appendChild(el('div', { className: 'sel' })); n.style.cssText = `left:${b[0] * u}px;top:${b[1] * u}px;width:${(b[2] - b[0]) * u}px;height:${(b[3] - b[1]) * u}px`;
   chosen = { v, set, b, n };
   $('hint').replaceChildren('Drag to move ', el('button', { className: 'red', textContent: 'Delete', style: 'font-weight:600;padding:6px 10px;margin:-6px -8px -6px 8px', onclick: () => { const c = chosen; unselect(); change(c.v, c.v.items.filter(s => !c.set.includes(s))); } }));
-  $('hint').style.bottom = '134px'; $('hint').hidden = false;
+  $('hint').style.bottom = $('tray').hidden ? '26px' : '134px'; $('hint').hidden = false;
 }
 function unselect() { chosen?.n.remove(); chosen = null; if (mode === 'draw') $('hint').hidden = true; }
 
@@ -604,6 +607,7 @@ function unselect() { chosen?.n.remove(); chosen = null; if (mode === 'draw') $(
 // Use actual page geometry, never a CSS transform of the entire scrollable book.
 // Remember the page object and normalized location once, before the gesture.
 let pinch = null, zoomScroll = null, zoomRedraw = null, lastW = 0;
+let tap = null, previousTriple = null;
 const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
 const near = y => {
   const at = scroll.getBoundingClientRect().top + y;
@@ -661,7 +665,7 @@ function finishZoom(immediate = false) {
 function resetZoom() {
   if (pinch?.raf) cancelAnimationFrame(pinch.raf);
   if (pinch?.note && !pinch.ended) finishNotePinch(pinch, true);
-  pinch = null; zoomScroll = null;
+  pinch = null; zoomScroll = null; tap = previousTriple = null;
   clearTimeout(zoomRedraw); zoomRedraw = null;
 }
 function zoomTo(z, x, y, preferred) {
@@ -721,21 +725,105 @@ function pinchFrame(p) {
   if (p.note) previewNote(p);
   else applyZoom(p.z, p.anchor, p.anchor.x + p.dx, p.anchor.y + p.dy);
 }
+// Recognize two quick, stationary three-finger taps. A three-finger tap
+// takes priority over a not-yet-established two-finger pinch, but never
+// over Apple Pencil writing. The first tap alone does not edit anything.
+function cancelFingerAction() {
+  if (!act) return;
+  lift(); act.n?.remove(); clearTimeout(act.hold);
+  if (act.kind === 'erase') act.v.items = act.before;
+  paint(act.v); act = null;
+}
+function tapMotion(t, contacts) {
+  for (const q of contacts) {
+    const p = t.points.get(q.identifier);
+    if (p && Math.hypot(q.clientX-p.x,q.clientY-p.y)>20) t.valid=false;
+  }
+}
+function tripleStart(e) {
+  const contacts=[...e.touches], now=e.timeStamp;
+  if (activePen || stylus(e) || contacts.some(t=>t.touchType==='stylus')) { tap=previousTriple=null; return false; }
+  if (!book || !contacts.length) return false;
+  if (!tap) tap={book,start:now,points:new Map(),peak:0,valid:true,locked:false,releasing:false};
+  const t=tap; tapMotion(t,contacts);
+  if (t.releasing) t.valid=false;
+  for (const q of contacts) if (!t.points.has(q.identifier)) t.points.set(q.identifier,{x:q.clientX,y:q.clientY});
+  t.peak=Math.max(t.peak,contacts.length);
+  if (t.points.size>3 || contacts.length>3 || now-t.start>180 && contacts.length>=3) t.valid=false;
+  if (contacts.length>=3 && !t.locked) {
+    if (act?.kind==='ink' && act.s.p.length>6) { t.valid=false; previousTriple=null; return false; }
+    t.locked=true;
+    const p=pinch;
+    if (p && !p.ended) {
+      if (p.raf) cancelAnimationFrame(p.raf);
+      if (t.valid) {
+        if(p.note)finishNotePinch(p,true);
+        else if(zoom!==p.start || scroll.scrollLeft!==p.left || scroll.scrollTop!==p.top) {
+          zoom=p.start;size();scroll.scrollLeft=p.left;scroll.scrollTop=p.top;
+          if(cur!==p.page){cur=p.page;counted();}
+        }
+      } else {
+        pinchFrame(p);p.ended=true;
+        if(p.note)finishNotePinch(p,false);else finishZoom(true);
+      }
+    }
+    cancelFingerAction();unselect();clearTimeout(mark.t);
+    for(const v of views)if(v.on)for(const n of v.box.querySelectorAll('.tb'))n.cancelNoteDrag?.();
+    // Keep pointer-up, native scrolling, and the remaining fingers from
+    // opening a text-note dialog or starting a stroke after one finger lifts.
+    pinch={ended:true,triple:true};
+    t.left=scroll.scrollLeft;t.top=scroll.scrollTop;
+    zoomScroll={x:t.left,y:t.top};
+  }
+  if (t.locked && e.cancelable)e.preventDefault();
+  return t.locked;
+}
+function tripleMove(e) {
+  if(!tap)return false;
+  tapMotion(tap,[...e.touches]);if(activePen||stylus(e))tap.valid=false;
+  if(!tap.locked)return false;
+  if(e.cancelable)e.preventDefault();
+  if(scroll.scrollLeft!==tap.left)scroll.scrollLeft=tap.left;
+  if(scroll.scrollTop!==tap.top)scroll.scrollTop=tap.top;
+  return true;
+}
+function tripleEnd(e) {
+  if(!tap)return false;
+  const t=tap,now=e.timeStamp;
+  tapMotion(t,[...e.changedTouches]);t.releasing=true;
+  if(e.type==='touchcancel'||activePen||stylus(e))t.valid=false;
+  if(t.locked&&e.cancelable)e.preventDefault();
+  if(e.touches.length&&e.type!=='touchcancel')return t.locked;
+  tap=null;
+  if(!t.locked){previousTriple=null;return false;}
+  pinch=null;
+  scroll.scrollLeft=t.left;scroll.scrollTop=t.top;zoomScroll={x:t.left,y:t.top};
+  if(t.valid&&t.book===book&&t.peak===3&&t.points.size===3&&now-t.start<=330){
+    const points=[...t.points.values()],x=points.reduce((a,p)=>a+p.x,0)/3,y=points.reduce((a,p)=>a+p.y,0)/3;
+    if(previousTriple&&previousTriple.book===book&&t.start-previousTriple.end<=450&&t.start>=previousTriple.end&&Math.hypot(x-previousTriple.x,y-previousTriple.y)<=110){
+      previousTriple=null;
+      $('undo').click();
+    }else previousTriple={book,end:now,x,y};
+  }else previousTriple=null;
+  return true;
+}
 scroll.addEventListener('touchstart', e => {
+  if (tripleStart(e)) return;
   if (pinch && !pinch.ended) { if (e.cancelable) e.preventDefault(); return; }
-  if (e.touches.length !== 2 || stylus(e) || [...e.touches].some(t=>t.touchType==='stylus') || act?.kind === 'ink' && act.s.p.length > 6 || !book) return;
+  if (e.touches.length !== 2 || activePen || stylus(e) || [...e.touches].some(t=>t.touchType==='stylus') || act?.kind === 'ink' && act.s.p.length > 6 || !book) return;
   const [x,y,d] = mid(e.touches);
   if (d < 1) return;
   if (e.cancelable) e.preventDefault();
-  if (act) { lift(); act.n?.remove(); clearTimeout(act.hold); if (act.kind === 'erase') act.v.items = act.before; paint(act.v); act = null; }
+  cancelFingerAction();
   unselect(); clearTimeout(mark.t);
   if (zoomRedraw) redrawZoom();
   const note = noteGrip(e.touches,x,y), anchor = note ? null : zoomAnchor(x,y);
   if (!note && !anchor) return;
   const start = note ? note.s.s : zoom;
-  pinch = { note, anchor, x, y, d, start, z:start, left:scroll.scrollLeft, top:scroll.scrollTop, dx:0, dy:0, raf:0, ended:false };
+  pinch = { note, anchor, x, y, d, start, z:start, page:cur, left:scroll.scrollLeft, top:scroll.scrollTop, dx:0, dy:0, raf:0, ended:false };
 }, { passive: false });
 scroll.addEventListener('touchmove', e => {
+  if (tripleMove(e)) return;
   const p = pinch; if (!p) return;
   if (e.cancelable) e.preventDefault();
   if (p.ended || e.touches.length !== 2) return;
@@ -744,6 +832,7 @@ scroll.addEventListener('touchmove', e => {
   if (!p.raf) p.raf=requestAnimationFrame(()=>pinchFrame(p));
 }, { passive: false });
 function unpinch(e) {
+  if (tripleEnd(e)) return;
   const p = pinch; if (!p || e.touches.length >= 2 && e.type !== 'touchcancel') return;
   if (e.cancelable) e.preventDefault();
   if (!p.ended) {
@@ -772,24 +861,32 @@ let settle; const refit = () => { if (act || pinch || zoomRedraw) return void (s
 scroll.addEventListener('scroll', () => { clearTimeout(settle); settle = setTimeout(refit, 60); if (!views.length || pinch) return; if (zoomScroll && Math.abs(scroll.scrollTop - zoomScroll.y) < 1 && Math.abs(scroll.scrollLeft - zoomScroll.x) < 1) return; zoomScroll = null; clearTimeout(mark.t); mark.t = setTimeout(mark, 250); const i = near(scroll.clientHeight * .4); if (i !== cur) { cur = i; counted(); } if (!$('card').hidden) $('card').hidden = true; }, { passive: true });
 
 /* ---------- modes and tray ---------- */
-function setMode(m) {
+function setTray(open) {
+  $('tray').hidden = !open;
+  $('writeMode').setAttribute('aria-expanded', String(open));
+  if (mode === 'draw' && chosen) $('hint').style.bottom = open ? '134px' : '26px';
+}
+function setMode(m, openPalette = m === 'draw') {
+  if (mode !== m) previousTriple = null;
   mode = m; const r = $('reader'); r.classList.toggle('draw', m === 'draw'); r.classList.toggle('box', m === 'box'); r.classList.toggle('finger', $('finger').checked);
   document.querySelectorAll('[data-mode]').forEach(b => b.setAttribute('aria-pressed', b.dataset.mode === m));
-  unselect(); $('tray').hidden = m !== 'draw'; $('hint').hidden = m !== 'box'; $('hint').style.bottom = ''; if (m === 'box') $('hint').textContent = 'Drag a box around the text';
+  unselect(); setTray(m === 'draw' && openPalette); $('hint').hidden = m !== 'box'; $('hint').style.bottom = ''; if (m === 'box') $('hint').textContent = 'Drag a box around the text';
   if (m !== 'read') getSelection()?.removeAllRanges(); $('selbar').hidden = true; $('card').hidden = true;
 }
-$('modes').addEventListener('click', e => { const b = e.target.closest('[data-mode]'); if (b) { closeMenus(); setMode(b.dataset.mode === mode ? 'read' : b.dataset.mode); } });
+$('modes').addEventListener('click', e => { const b = e.target.closest('[data-mode]'); if (b) { closeMenus(); if (b.dataset.mode === 'draw' && mode === 'draw') setTray($('tray').hidden); else setMode(b.dataset.mode); } });
 const body = '<path d="M9 40h22v60H9z" fill="#fff" stroke="#c3c8d1"/><path d="M24 40h7v60h-7z" fill="#e6e9ee"/>';
 const ART = { pen: c => `<path d="M20 4l5 15H15z" fill="${c}"/><path d="M15 19h10l6 22H9z" fill="#fff" stroke="#c3c8d1"/>${body}<path d="M9 58h22v5H9z" fill="${c}"/>`, hl: c => `<path d="M13 13l14-7v18H13z" fill="${c}"/><path d="M12 23h16l3 18H9z" fill="#fff" stroke="#c3c8d1"/>${body}<path d="M9 56h22v9H9z" fill="${c}"/>`, eraser: () => `<rect x="9" y="10" width="22" height="34" rx="6" fill="#f29aa2"/>${body}`, lasso: () => `<path d="M20 6l11 35H9z" fill="#b8bec9"/><path d="M14 26l10-8M11 36l16-12M17 41l12-8" stroke="#fff" stroke-width="2.500"/>${body}` };
 const NAMES = { pen: 'Pen', hl: 'Highlighter', eraser: 'Eraser', lasso: 'Lasso, to move or delete writing' };
 function tray() {
   const t = pens.tool, set = t === 'hl' ? LIGHTS : COLORS, own = pens[t];
-  $('tools').replaceChildren(...Object.keys(ART).map(k => { const b = el('button', { innerHTML: `<svg viewBox="0 0 40 100" aria-hidden="true">${ART[k](k === 'pen' ? COLORS[pens.pen.c][1] : LIGHTS[pens.hl.c][1])}</svg>`, onclick: () => { pens.tool = k; unselect(); tray(); } }); b.setAttribute('aria-label', NAMES[k]); b.setAttribute('aria-pressed', k === t); return b; }));
+  $('tools').replaceChildren(...Object.keys(ART).map(k => { const b = el('button', { innerHTML: `<svg viewBox="0 0 40 100" aria-hidden="true">${ART[k](k === 'pen' ? COLORS[pens.pen.c][1] : LIGHTS[pens.hl.c][1])}</svg>`, onclick: () => { pens.tool = k; unselect(); tray(); setTray(false); } }); b.setAttribute('aria-label', NAMES[k]); b.setAttribute('aria-pressed', k === t); return b; }));
   $('cols').style.visibility = $('sizes').style.visibility = own ? '' : 'hidden';
   if (own) {
-    $('cols').replaceChildren(...set.map(([n, c], i) => { const b = el('button', { onclick: () => { own.c = i; tray(); } }, el('i')); b.style.color = c; b.firstChild.style.background = c; b.setAttribute('aria-label', n); b.setAttribute('aria-pressed', i === own.c); return b; }));
-    $('sizes').replaceChildren(...['Thin', 'Medium', 'Thick'].map((n, i) => { const b = el('button', { onclick: () => { own.w = i; tray(); } }, el('i')); b.firstChild.style.height = [2, 5, 9][i] + 'px'; b.setAttribute('aria-label', n); b.setAttribute('aria-pressed', i === own.w); return b; }));
+    $('cols').replaceChildren(...set.map(([n, c], i) => { const b = el('button', { onclick: () => { own.c = i; tray(); setTray(false); } }, el('i')); b.style.color = c; b.firstChild.style.background = c; b.setAttribute('aria-label', n); b.setAttribute('aria-pressed', i === own.c); return b; }));
+    $('sizes').replaceChildren(...['Thin', 'Medium', 'Thick'].map((n, i) => { const b = el('button', { onclick: () => { own.w = i; tray(); setTray(false); } }, el('i')); b.firstChild.style.height = [2, 5, 9][i] + 'px'; b.setAttribute('aria-label', n); b.setAttribute('aria-pressed', i === own.w); return b; }));
   }
+  const write=$('writeMode'); write.style.setProperty('--pen-color',own?set[own.c][1]:'#fff');
+  write.title=NAMES[t]+' · Tap to open or hide tools'; write.setAttribute('aria-label', NAMES[t]+' tools');
   mem.set('pens', JSON.stringify(pens));
 }
 
@@ -1031,7 +1128,7 @@ $('count').onclick = async () => {
   bar.oninput = () => { n.value = bar.value; look(+bar.value); }; n.oninput = () => { bar.value = n.value || 1; look(+bar.value); };
   n.onkeydown = e => { if (e.key === 'Enter') $('askYes').click(); }; look(cur + 1);
   if (await ask({ title: 'Go to page', yes: 'Go', body: el('div', {}, pic, bar, n) })) glideTo(Math.max(1, Math.min(views.length, +n.value || 1)) - 1); };
-$('finger').checked = mem.get('finger') === '1'; $('finger').onchange = () => { mem.set('finger', $('finger').checked ? '1' : '0'); setMode(mode); };
+$('finger').checked = mem.get('finger') === '1'; $('finger').onchange = () => { mem.set('finger', $('finger').checked ? '1' : '0'); setMode(mode, !$('tray').hidden); };
 $('lang').value = mem.get('lang') || 'English'; $('lang').onchange = () => mem.set('lang', $('lang').value);
 $('back').onclick = async () => {
   closeMenus(); clearTimeout(mark.t); mark(); setMode('read'); const b = book; sendPlace(b.id); await flush();     // saving carries on while the shelf opens
